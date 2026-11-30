@@ -14,10 +14,14 @@ currently holds stage 0.
 `stage0/` builds the two pieces a JIT needs, on 64-bit RISC-V Linux:
 
 - **Instruction encoders** (`src/encode.rs`): pure functions that turn instructions such as `add` into 32-bit
-  machine words. Registers and the opcode, funct3 and funct7 fields are range-checked, and errors come back as a
-  `Result`. They are tested against the encodings LLVM's assembler produces.
-- **Running code from memory** (`src/exec.rs`, not written yet): map a page, write the words, make it executable, and
-  call it.
+  machine words. Registers, 12-bit immediates and the opcode, funct3 and funct7 fields are range-checked, and errors
+  come back as a `Result`. They are tested against the encodings LLVM's assembler produces.
+- **Running code from memory** (`src/exec.rs`): map fresh memory as read + write, copy the words in, switch it to
+  read + execute (never writable and executable at once), and flush the instruction cache. Calling the code is the
+  next step.
+
+`src/main.rs` uses the encoders to build a four-instruction function, `fn(a, b) -> a + b`, and hands it to
+`exec.rs`.
 
 ## Build and test
 
@@ -44,7 +48,7 @@ cargo test --target riscv64gc-unknown-linux-gnu
 
 While stage 0 is in progress:
 - `cargo run` on your own machine stops with a message asking for the RISC-V target.
-- On RISC-V, `cargo run` stops at `not yet implemented`.
+- On RISC-V, `cargo run` maps, fills and protects the memory, then stops at `not yet implemented` in `call2`.
 
 ## Plan
 

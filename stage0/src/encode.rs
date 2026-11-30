@@ -202,11 +202,11 @@ mod tests {
     }
     #[test]
     fn mv_a5_a0() {
-        assert_eq!(mv(A5, A0), Ok(0b0000_0000_0000_0101_0000_0111_1001_0011));
+        assert_eq!(mv(A5, A0), Ok(0x00050793));
     }
     #[test]
     fn mv_a0_a5() {
-        assert_eq!(mv(A0, A5), Ok(0b0000_0000_0000_0111_1000_0101_0001_0011));
+        assert_eq!(mv(A0, A5), Ok(0x00078513));
     }
     #[test]
     fn test_ret() {
