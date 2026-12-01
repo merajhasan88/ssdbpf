@@ -49,7 +49,7 @@ impl ExecBuf {
         }
         let byte_len = code
             .len()
-            .checked_mul(4)
+            .checked_mul(core::mem::size_of::<u32>())
             .ok_or(ExecError::TooLarge(code.len()))?;
 
         // Safety:
@@ -94,13 +94,17 @@ impl ExecBuf {
         }
         Ok(buf)
     }
+    //Safety: The words given to new() form a function following the C calling convention: arguments in a0 and a1, result in a0.
+    // This function returns (ends with a ret back through ra).
+    // It only changes registers the convention allows it to change.
 
-    /// Calls the code as `extern "C" fn(u64, u64) -> u64`.
-    ///
-    /// # Safety
-    /// TODO: what must the caller guarantee about the code in this buffer?
     pub unsafe fn call2(&self, a: u64, b: u64) -> u64 {
-        todo!()
+        // Safety: the memory is ready (because of new()), and the caller has promised the contents are such a function.
+        // new() already guarantees: the memory is mapped, holds the words, is read + execute, and the instruction cache has been flushed. So the CPU can run it.
+        let pointer = unsafe {
+            core::mem::transmute::<*mut c_void, extern "C" fn(u64, u64) -> u64>(self.ptr)
+        };
+        pointer(a, b)
     }
 }
 

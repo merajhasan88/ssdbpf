@@ -31,19 +31,23 @@ fn main() -> ExitCode {
 
 #[cfg(target_arch = "riscv64")]
 fn run() -> Result<(), String> {
-    // Part A: paste the four words here (from llvm-mc-14 output).
-    // Part B: build them with the functions in `encode` instead.
-    //let code: &[u32] = &[0x00050793, 0x00b787b3, 0x00078513, 0x00008067];
-    fn run_all() -> Result<[u32; 4], EncodeError> {
-        Ok([mv(A5, A0)?, add(A5, A5, A1)?, mv(A0, A5)?, ret()?])
+    fn run_all() -> Result<[u32; 5], EncodeError> {
+        Ok([
+            mv(A5, A0)?,
+            add(A5, A5, A1)?,
+            addi(A5, A5, -1)?,
+            mv(A0, A5)?,
+            ret()?,
+        ])
     }
     let instructions = run_all().map_err(|e| format!("{e:?}"))?;
     let buf = exec::ExecBuf::new(&instructions).map_err(|e| format!("{e:?}"))?;
 
-    // SAFETY: TODO — why is calling this code sound? (see the `# Safety` section on `call2`)
+    // # SAFETY: The words are correct and follow the C convention. The last word is ret and they only change registers they are allowed to.
+    // The words also never read or write memory.
     let result = unsafe { buf.call2(40, 2) };
 
-    println!("40 + 2 = {result}");
+    println!("40 + 2 -1 = {result}");
     Ok(())
 }
 
