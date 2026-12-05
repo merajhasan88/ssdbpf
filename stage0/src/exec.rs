@@ -2,6 +2,7 @@
 //! Linux-specific: on the Pico 2 (no OS) this module gets rewritten; `encode` does not.
 
 use core::ffi::{c_int, c_long, c_ulong, c_void};
+use std::fmt;
 
 unsafe extern "C" {
     fn mmap(
@@ -32,6 +33,30 @@ pub enum ExecError {
     Flush(std::io::Error),
     Empty,
     TooLarge(usize),
+}
+
+/// Display for ExecError
+impl fmt::Display for ExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExecError::Empty => write!(f, "the buffer is empty"),
+            ExecError::TooLarge(n) => {
+                write!(f, "{n} instructions is too many to compute a size in bytes")
+            }
+            ExecError::Map(e) => write!(
+                f,
+                "the fresh mapping that was requested by mmap, failed with this error: {e}"
+            ),
+            ExecError::Protect(e) => write!(
+                f,
+                "something went wrong with the mprotect. see this error: {e}"
+            ),
+            ExecError::Flush(e) => write!(
+                f,
+                "something went wrong with the instruction-cache flush. see this error: {e}"
+            ),
+        }
+    }
 }
 
 /// Generated code in memory: writable while it is filled, then executable only (never both).
@@ -77,7 +102,7 @@ impl ExecBuf {
         unsafe {
             core::ptr::copy_nonoverlapping(code.as_ptr(), mmap_ptr.cast::<u32>(), code.len())
         };
-        // Safety: the copy changes only our own mapping so no other memory is affected. And the copy above is finished,
+        // Safety: the mprotect changes only our own mapping so no other memory is affected. And the copy above is finished,
         //and nothing writes to that memory afterwards.
         let mprotect_result = unsafe { mprotect(mmap_ptr, byte_len, PROT_READ | PROT_EXEC) };
         if mprotect_result != 0 {
@@ -94,10 +119,10 @@ impl ExecBuf {
         }
         Ok(buf)
     }
-    //Safety: The words given to new() form a function following the C calling convention: arguments in a0 and a1, result in a0.
-    // This function returns (ends with a ret back through ra).
-    // It only changes registers the convention allows it to change.
-
+    /// # Safety:
+    ///The words given to new() form a function following the C calling convention: arguments in a0 and a1, result in a0.
+    /// This function returns (ends with a ret back through ra).
+    /// It only changes registers the convention allows it to change.
     pub unsafe fn call2(&self, a: u64, b: u64) -> u64 {
         // Safety: the memory is ready (because of new()), and the caller has promised the contents are such a function.
         // new() already guarantees: the memory is mapped, holds the words, is read + execute, and the instruction cache has been flushed. So the CPU can run it.

@@ -1,6 +1,8 @@
 //! RISC-V (RV64I) instruction encoders: pure functions, no memory, no OS.
 //! This module carries over unchanged into the stage-3 JIT and onto the Pico 2.
 
+use core::fmt;
+
 /// A register number, x0..x31.
 pub type Reg = u8;
 
@@ -15,8 +17,10 @@ pub const RA: Reg = 1;
 pub const A0: Reg = 10;
 /// Register x11 (ABI name `a1`)
 pub const A1: Reg = 11;
+#[cfg(test)]
 /// Register x12 (ABI name `a2`)
 pub const A2: Reg = 12;
+#[cfg(test)]
 /// Register x13 (ABI name `a3`)
 pub const A3: Reg = 13;
 /// Register x15 (ABI name `a5`)
@@ -30,6 +34,27 @@ pub enum EncodeError {
     ImmediateOutOfRange(i64),
     /// A field either out of range or in case of opcode not having right-most bits correct
     FieldOutOfRange(u32, FieldName),
+}
+
+/// Display for EncodeError
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EncodeError::BadRegister(reg) => {
+                write!(f, "the register {reg} is outside range x0 to x31")
+            }
+            EncodeError::ImmediateOutOfRange(imm) => {
+                write!(
+                    f,
+                    "the immediate {imm} does not fit the instruction's immediate field"
+                )
+            }
+            EncodeError::FieldOutOfRange(size, field) => write!(
+                f,
+                "the field {field:?} is either out of range or in case of opcode not having right-most bits correct. its value is {size}"
+            ),
+        }
+    }
 }
 
 /// Field Name

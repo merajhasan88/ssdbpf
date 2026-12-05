@@ -40,14 +40,14 @@ fn run() -> Result<(), String> {
             ret()?,
         ])
     }
-    let instructions = run_all().map_err(|e| format!("{e:?}"))?;
-    let buf = exec::ExecBuf::new(&instructions).map_err(|e| format!("{e:?}"))?;
+    let instructions = run_all().map_err(|e| e.to_string())?;
+    let buf = exec::ExecBuf::new(&instructions).map_err(|e| e.to_string())?;
 
-    // # SAFETY: The words are correct and follow the C convention. The last word is ret and they only change registers they are allowed to.
+    // # SAFETY: The words are built by encoders tested against llvm-mc, and that they only write a5 and a0, which the psABI marks as not preserved across callscorrect and follow the C convention. The last word is ret and they only change registers they are allowed to.
     // The words also never read or write memory.
     let result = unsafe { buf.call2(40, 2) };
 
-    println!("40 + 2 -1 = {result}");
+    println!("40 + 2 - 1 = {result}");
     Ok(())
 }
 

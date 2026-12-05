@@ -17,11 +17,14 @@ currently holds stage 0.
   machine words. Registers, 12-bit immediates and the opcode, funct3 and funct7 fields are range-checked, and errors
   come back as a `Result`. They are tested against the encodings LLVM's assembler produces.
 - **Running code from memory** (`src/exec.rs`): map fresh memory as read + write, copy the words in, switch it to
-  read + execute (never writable and executable at once), and flush the instruction cache. Calling the code is the
-  next step.
+  read + execute (never writable and executable at once), flush the instruction cache, and call the code as a C
+  function. The mapping is released automatically when it goes out of scope.
 
-`src/main.rs` uses the encoders to build a four-instruction function, `fn(a, b) -> a + b`, and hands it to
-`exec.rs`.
+`src/main.rs` uses the encoders to build a five-instruction function, `fn(a, b) -> a + b - 1`, runs it with 40 and 2,
+and prints the result, 41.
+
+Failures don't crash the program. If an encoder rejects an operand, or a system call fails, it prints a readable
+message (with the operating system's reason, where there is one) and exits with status 1.
 
 ## Build and test
 
@@ -46,9 +49,15 @@ cargo test --target riscv64gc-unknown-linux-gnu
 `stage0/.cargo/config.toml` sets the linker, static linking and the QEMU runner. Builds print linker warnings about
 `getpwuid_r` and `getaddrinfo` in static binaries; they are harmless here.
 
-While stage 0 is in progress:
-- `cargo run` on your own machine stops with a message asking for the RISC-V target.
-- On RISC-V, `cargo run` maps, fills and protects the memory, then stops at `not yet implemented` in `call2`.
+Running it:
+
+```sh
+cd stage0
+cargo run --target riscv64gc-unknown-linux-gnu
+```
+
+This prints the result computed by the generated code, 41. A plain `cargo run` on a non-RISC-V machine stops with a
+message asking for the RISC-V target.
 
 ## Plan
 
