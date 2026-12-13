@@ -6,10 +6,10 @@ An eBPF runtime for NVMe computational storage, written in Rust.
 host can send eBPF programs to the drive and have them run next to the data. This follows the NVMe Computational
 Programs command set (TP4091).
 
-**Status: early development.** Nothing here runs eBPF yet. The project is being built in stages, and this repository
-currently holds stage 0.
+**Status: early development.** The project is being built in stages. Stage 0 is complete; stage 1, an eBPF
+interpreter, is in progress and doesn't run eBPF programs yet.
 
-## Stage 0: RISC-V warm-up (in progress)
+## Stage 0: RISC-V warm-up (complete)
 
 `stage0/` builds the two pieces a JIT needs, on 64-bit RISC-V Linux:
 
@@ -26,7 +26,7 @@ and prints the result, 41.
 Failures don't crash the program. If an encoder rejects an operand, or a system call fails, it prints a readable
 message (with the operating system's reason, where there is one) and exits with status 1.
 
-## Build and test
+### Build and test
 
 You need a Rust toolchain with edition 2024 support (developed on Rust 1.100).
 
@@ -59,6 +59,43 @@ cargo run --target riscv64gc-unknown-linux-gnu
 This prints the result computed by the generated code, 41. A plain `cargo run` on a non-RISC-V machine stops with a
 message asking for the RISC-V target.
 
+## Stage 1: an eBPF interpreter (in progress)
+
+`stage1/` holds two parts:
+
+- **The interpreter library** (`src/lib.rs`, crate name `ebpf`): it uses no standard library, so it can also run on a
+  microcontroller, contains no `unsafe` code, and is built with strict lints against unchecked arithmetic and
+  indexing. It decodes eBPF instructions in the format of RFC 9669 (tested); executing them is the next part to be
+  written.
+- **A conformance plugin** (`src/bin/conformance_plugin.rs`): the small program that the
+  [bpf_conformance](https://github.com/Alan-Jowett/bpf_conformance) test suite starts for each test. It reads the
+  program as hex text on stdin and the test's memory as its first argument, runs the interpreter, and prints r0 in
+  hex.
+
+### Running the conformance tests
+
+Build bpf_conformance by following its README (on Ubuntu it needs CMake and the Boost filesystem and program-options
+libraries):
+
+```sh
+git clone --recurse-submodules https://github.com/Alan-Jowett/bpf_conformance.git
+cd bpf_conformance
+cmake -S . -B build
+cmake --build build
+```
+
+Then point `BPF_CONFORMANCE_DIR` at that folder and run the script:
+
+```sh
+export BPF_CONFORMANCE_DIR=/path/to/bpf_conformance
+cd stage1
+cargo test
+./conformance.sh            # all tests: ends with "Passed N out of 312 tests."
+./conformance.sh add        # a single test (tests/add.data), with the runner's debug output
+```
+
+Until execution is written, every test reports an error and the count is 0.
+
 ## Plan
 
 1. Stage 0: RISC-V encoders and running code from memory
@@ -67,7 +104,7 @@ message asking for the RISC-V target.
 4. Stage 3: a JIT from eBPF to 64-bit RISC-V, under QEMU
 5. Stage 4: a JIT for 32-bit RISC-V, on a Raspberry Pi Pico 2 (RP2350)
 
-After that: memory bounds checks, an instruction budget, more backends, and an emulated NVMe device.
+After that: a verifier, more backends, and an emulated NVMe device.
 
 ## License
 

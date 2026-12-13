@@ -1,0 +1,15 @@
+[package]
+name = "stage1"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# The interpreter: a library with no operating-system dependencies (it must also build for the Pico 2).
+[lib]
+name = "ebpf"
+path = "src/lib.rs"
+
+# The program the bpf_conformance runner talks to.
+[[bin]]
+name = "conformance_plugin"
+path = "src/bin/conformance_plugin.rs"
