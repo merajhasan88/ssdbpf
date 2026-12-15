@@ -65,8 +65,10 @@ message asking for the RISC-V target.
 
 - **The interpreter library** (`src/lib.rs`, crate name `ebpf`): it uses no standard library, so it can also run on a
   microcontroller, contains no `unsafe` code, and is built with strict lints against unchecked arithmetic and
-  indexing. It decodes eBPF instructions in the format of RFC 9669 (tested); executing them is the next part to be
-  written.
+  indexing. It decodes eBPF instructions in the format of RFC 9669 and executes the arithmetic instructions: add,
+  subtract, or, and, xor, shifts, arithmetic shift right, negate and move, in both 64-bit and 32-bit forms, with an
+  immediate or a register as the operand. Register numbers are checked, r10 (the frame pointer) can't be written,
+  and an instruction budget stops runaway programs; any of these problems ends the run with an error, never a crash.
 - **A conformance plugin** (`src/bin/conformance_plugin.rs`): the small program that the
   [bpf_conformance](https://github.com/Alan-Jowett/bpf_conformance) test suite starts for each test. It reads the
   program as hex text on stdin and the test's memory as its first argument, runs the interpreter, and prints r0 in
@@ -94,7 +96,9 @@ cargo test
 ./conformance.sh add        # a single test (tests/add.data), with the runner's debug output
 ```
 
-Until execution is written, every test reports an error and the count is 0.
+The interpreter currently passes 46 of the 312 tests: the ones that use only the instructions above. The rest
+need jumps, memory access, multiplication and division, calls or atomic operations, which come next; until then
+those tests stop with an "invalid opcode" error.
 
 ## Plan
 

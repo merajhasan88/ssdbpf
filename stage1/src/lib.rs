@@ -14,6 +14,7 @@
 )]
 
 use core::fmt;
+const SOURCE_K: u8 = 0x00;
 
 /// What can go wrong while running a program. Add variants as you need them;
 /// each should carry enough detail (for example the program counter) to find the problem.
@@ -22,8 +23,25 @@ pub enum VmError {
     /// The program counter left the program (for example: no `exit` at the end).
     PcOutOfRange(usize),
     /// An opcode this interpreter doesn't implement (yet).
-    BadOpcode { pc: usize, opcode: u8 },
+    BadOpcode {
+        pc: usize,
+        opcode: u8,
+    },
     // TODO: more variants as the milestones need them.
+    InvalidRegister {
+        pc: usize,
+        reg: usize,
+    },
+    ReadOnlyRegister {
+        pc: usize,
+        reg: usize,
+    },
+    InvalidProgramLength {
+        len: usize,
+    },
+    BudgetExceeded {
+        pc: usize,
+    },
 }
 
 // TODO (milestone 1): implement `core::fmt::Display` for `VmError` (as in Task 1: use `core::fmt`).
@@ -34,6 +52,21 @@ impl fmt::Display for VmError {
             VmError::PcOutOfRange(n) => write!(f, "the program counter {n} left the program"),
             VmError::BadOpcode { pc, opcode } => {
                 write!(f, "invalid opcode 0x{opcode:02X} at PC {pc}")
+            }
+            VmError::InvalidRegister { pc, reg } => {
+                write!(f, "invalid register R{reg} at PC {pc}")
+            }
+            VmError::ReadOnlyRegister { pc, reg } => {
+                write!(f, "cannot write to read-only register R{reg} at PC {pc}")
+            }
+            VmError::InvalidProgramLength { len } => {
+                write!(
+                    f,
+                    "invalid program length: {len} bytes. Expected a multiple of 8"
+                )
+            }
+            VmError::BudgetExceeded { pc } => {
+                write!(f, "Instruction execution budget exceeded at PC {pc}")
             }
         }
     }
@@ -73,7 +106,140 @@ fn decode(program: &[u8], pc: usize) -> Result<Insn, VmError> {
 /// - r2 holds the length of `mem` in bytes when the program starts
 /// - r0 at `exit` is the program's result
 pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
-    todo!()
+    // Each run gets fresh registers. Every call to run is a new program starting from a clean state. Nothing left over from a previous program can leak into the next one, which matters when untrusted programs run one after another on an SSD.
+    let mut regs = [0u64; 11];
+    let budget: usize = 10_000;
+    if program.is_empty() || !program.len().is_multiple_of(8) {
+        return Err(VmError::InvalidProgramLength { len: program.len() });
+    }
+    regs[2] = mem.len() as u64;
+    let mut pc: usize = 0;
+    for _ in 0..budget {
+        let insn = decode(program, pc)?;
+        let class = insn.opcode & 0x07;
+        let source = insn.opcode & 0x08;
+        let code = insn.opcode & 0xf0;
+        let here = pc;
+        pc = pc.wrapping_add(1);
+        match class {
+            //JMP
+            0x05 => match code {
+                0x90 if source == SOURCE_K => return Ok(regs[0]),
+                _ => {
+                    return Err(VmError::BadOpcode {
+                        pc: here,
+                        opcode: insn.opcode,
+                    });
+                }
+            },
+            //ALU64
+            0x07 => {
+                //Assign operand value either as imm or src
+                let operand: u64 = if source == SOURCE_K {
+                    insn.imm as i64 as u64
+                } else {
+                    let s = usize::from(insn.src);
+                    //.get returns None for any number past the last slot
+                    *regs
+                        .get(s)
+                        .ok_or(VmError::InvalidRegister { pc: here, reg: s })?
+                };
+
+                //Assign dst value
+                let dst_value: u64 =
+                    *regs
+                        .get(usize::from(insn.dst))
+                        .ok_or(VmError::InvalidRegister {
+                            pc: here,
+                            reg: usize::from(insn.dst),
+                        })?;
+
+                let result: u64 = match code {
+                    0xb0 => operand, // MOV:  dst = src
+                    0x00 => dst_value.wrapping_add(operand),
+                    0x10 => dst_value.wrapping_sub(operand),
+                    0x40 => dst_value | operand,
+                    0x50 => dst_value & operand,
+                    0x60 => dst_value << (operand & 63),
+                    0x70 => dst_value >> (operand & 63),
+                    0x80 if source == SOURCE_K => dst_value.wrapping_neg(),
+                    0xa0 => dst_value ^ operand,
+                    0xc0 => ((dst_value as i64) >> (operand & 63)) as u64,
+                    _ => {
+                        return Err(VmError::BadOpcode {
+                            pc: here,
+                            opcode: insn.opcode,
+                        });
+                    }
+                };
+                //Write result into dst
+                let r = usize::from(insn.dst);
+                match regs.get_mut(r) {
+                    Some(slot) if r != 10 => *slot = result,
+                    Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: r }),
+                    None => return Err(VmError::InvalidRegister { pc: here, reg: r }),
+                };
+            }
+            //ALU 32 bit
+            0x04 => {
+                //Assign operand value either as imm or src
+                let operand: u32 = if source == SOURCE_K {
+                    insn.imm as u32
+                } else {
+                    let s = usize::from(insn.src);
+                    //.get returns None for any number past the last slot
+                    *regs
+                        .get(s)
+                        .ok_or(VmError::InvalidRegister { pc: here, reg: s })?
+                        as u32
+                };
+
+                //Assign dst value
+                let dst_value: u32 =
+                    *regs
+                        .get(usize::from(insn.dst))
+                        .ok_or(VmError::InvalidRegister {
+                            pc: here,
+                            reg: usize::from(insn.dst),
+                        })? as u32;
+
+                let result: u32 = match code {
+                    0xb0 => operand, // MOV:  dst = src
+                    0x00 => dst_value.wrapping_add(operand),
+                    0x10 => dst_value.wrapping_sub(operand),
+                    0x40 => dst_value | operand,
+                    0x50 => dst_value & operand,
+                    0x60 => dst_value << (operand & 31),
+                    0x70 => dst_value >> (operand & 31),
+                    0x80 if source == SOURCE_K => dst_value.wrapping_neg(),
+                    0xa0 => dst_value ^ operand,
+                    0xc0 => ((dst_value as i32) >> (operand & 31)) as u32,
+                    _ => {
+                        return Err(VmError::BadOpcode {
+                            pc: here,
+                            opcode: insn.opcode,
+                        });
+                    }
+                };
+                //Write result into dst
+                let r = usize::from(insn.dst);
+                match regs.get_mut(r) {
+                    Some(slot) if r != 10 => *slot = u64::from(result),
+                    Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: r }),
+                    None => return Err(VmError::InvalidRegister { pc: here, reg: r }),
+                };
+            }
+
+            _ => {
+                return Err(VmError::BadOpcode {
+                    pc: here,
+                    opcode: insn.opcode,
+                });
+            }
+        };
+    }
+
+    Err(VmError::BudgetExceeded { pc })
 }
 
 #[cfg(test)]
