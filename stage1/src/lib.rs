@@ -15,6 +15,13 @@
 
 use core::fmt;
 const SOURCE_K: u8 = 0x00;
+const SOURCE_X: u8 = 0x08;
+/// Address of the first stack byte.
+const STACK_BASE: u64 = 0x10_0000_0000;
+/// Address of `mem[0]`.
+const INPUT_BASE: u64 = 0x4000_0000_0000_0000;
+/// Bytes of stack.
+const STACK_SIZE: usize = 512;
 
 /// What can go wrong while running a program. Add variants as you need them;
 /// each should carry enough detail (for example the program counter) to find the problem.
@@ -42,6 +49,11 @@ pub enum VmError {
     BudgetExceeded {
         pc: usize,
     },
+    /// A load or store outside the stack and the input memory.
+    OutOfBounds {
+        pc: usize,
+        addr: u64,
+    },
 }
 
 // TODO (milestone 1): implement `core::fmt::Display` for `VmError` (as in Task 1: use `core::fmt`).
@@ -67,6 +79,12 @@ impl fmt::Display for VmError {
             }
             VmError::BudgetExceeded { pc } => {
                 write!(f, "Instruction execution budget exceeded at PC {pc}")
+            }
+            VmError::OutOfBounds { pc, addr } => {
+                write!(
+                    f,
+                    "Out-of-bounds memory access at PC {pc}: address 0x{addr:016x}"
+                )
             }
         }
     }
@@ -129,6 +147,45 @@ fn condition(code: u8, a: u64, b: u64, wide: bool) -> Option<bool> {
         _ => return None,
     })
 }
+
+/// Turns a program's address into the bytes it means.
+/// Returns a slice of exactly `len` bytes from `mem` or `stack`,
+/// or `OutOfBounds` if any of those bytes doesn't exist.
+fn translate<'a>(
+    mem: &'a mut [u8],
+    stack: &'a mut [u8],
+    pc: usize,
+    addr: u64,
+    len: usize,
+) -> Result<&'a mut [u8], VmError> {
+    // The one error this function can return.
+    let oob = VmError::OutOfBounds { pc, addr };
+
+    // Which region? The input starts above the stack, so one comparison decides.
+    let (base, region) = if addr >= INPUT_BASE {
+        (INPUT_BASE, mem)
+    } else {
+        (STACK_BASE, stack)
+    };
+
+    //position = addr - base, as a usize
+    let position: usize = addr
+        .checked_sub(base)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(oob)?;
+
+    // end = position + len
+    let end: usize = len.checked_add(position).ok_or(oob)?;
+
+    // the bytes from position up to end (not including end) of `region`
+    /*match region.get_mut(position..end) {
+        Some(bytes) => Ok(bytes),
+        None => return Err(oob),
+    }*/
+    //Turning Some(x) into Ok(x) and None into an error is exactly what .ok_or(...) does, so the whole match fits on one line:
+    region.get_mut(position..end).ok_or(oob)
+}
+
 /// Runs `program` (raw eBPF bytes, little-endian) with `mem` as its input memory, and returns r0.
 ///
 /// Conventions used by the bpf_conformance tests (see the study guide):
@@ -142,6 +199,10 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
         return Err(VmError::InvalidProgramLength { len: program.len() });
     }
     regs[2] = mem.len() as u64;
+    regs[1] = INPUT_BASE;
+    regs[10] = STACK_BASE.wrapping_add(STACK_SIZE as u64);
+    let mut stack = [0u8; STACK_SIZE];
+
     let mut pc: usize = 0;
     for _ in 0..budget {
         let insn = decode(program, pc)?;
@@ -265,7 +326,7 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                         }
                     }
                     0xa0 if insn.off == 0 => dst_value ^ operand,
-                    0xb0 if source == 0x08 && matches!(insn.off, 8 | 16 | 32) => {
+                    0xb0 if source == SOURCE_X && matches!(insn.off, 8 | 16 | 32) => {
                         if insn.off == 8 {
                             operand as i8 as i64 as u64
                         } else if insn.off == 16 {
@@ -275,6 +336,16 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                         }
                     }
                     0xc0 if insn.off == 0 => ((dst_value as i64) >> (operand & 63)) as u64,
+                    0xd0 if source == SOURCE_K && matches!(insn.imm, 16 | 32 | 64) => {
+                        if insn.imm == 16 {
+                            (dst_value as u16).swap_bytes() as u64
+                        } else if insn.imm == 32 {
+                            (dst_value as u32).swap_bytes() as u64
+                        } else {
+                            dst_value.swap_bytes()
+                        }
+                    }
+
                     _ => {
                         return Err(VmError::BadOpcode {
                             pc: here,
@@ -304,26 +375,146 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                         as u32
                 };
 
-                //Assign dst value
-                let dst_value: u32 =
+                //Assign 64bit dst value
+                let dst_value64: u64 =
                     *regs
                         .get(usize::from(insn.dst))
                         .ok_or(VmError::InvalidRegister {
                             pc: here,
                             reg: usize::from(insn.dst),
-                        })? as u32;
+                        })?;
+
+                //Assign 32bit dst value
+                let dst_value: u32 = dst_value64 as u32;
+
                 // Applying the operations and checking if they work
-                let result: u32 = match code {
-                    0xb0 => operand,
-                    0x00 => dst_value.wrapping_add(operand),
-                    0x10 => dst_value.wrapping_sub(operand),
-                    0x40 => dst_value | operand,
-                    0x50 => dst_value & operand,
-                    0x60 => dst_value << (operand & 31),
-                    0x70 => dst_value >> (operand & 31),
-                    0x80 if source == SOURCE_K => dst_value.wrapping_neg(),
-                    0xa0 => dst_value ^ operand,
-                    0xc0 => ((dst_value as i32) >> (operand & 31)) as u32,
+                let result64: u64 = if code == 0xd0 {
+                    match code {
+                        0xd0 if source == SOURCE_K && matches!(insn.imm, 16 | 32 | 64) => {
+                            if insn.imm == 16 {
+                                dst_value64 & 0xFFFF
+                            } else if insn.imm == 32 {
+                                dst_value64 & 0xFFFF_FFFF
+                            } else {
+                                dst_value64
+                            }
+                        }
+                        0xd0 if source == SOURCE_X && matches!(insn.imm, 16 | 32 | 64) => {
+                            if insn.imm == 16 {
+                                (dst_value64 as u16).swap_bytes() as u64
+                            } else if insn.imm == 32 {
+                                (dst_value64 as u32).swap_bytes() as u64
+                            } else {
+                                dst_value64.swap_bytes()
+                            }
+                        }
+                        _ => {
+                            return Err(VmError::BadOpcode {
+                                pc: here,
+                                opcode: insn.opcode,
+                            });
+                        }
+                    }
+                } else {
+                    let result: u32 = match code {
+                        0xb0 if insn.off == 0 => operand,
+                        0x00 if insn.off == 0 => dst_value.wrapping_add(operand),
+                        0x10 if insn.off == 0 => dst_value.wrapping_sub(operand),
+                        0x20 if insn.off == 0 => dst_value.wrapping_mul(operand),
+                        0x30 if insn.off == 0 => dst_value.checked_div(operand).unwrap_or(0),
+                        0x30 if insn.off == 1 => {
+                            if operand != 0 {
+                                (dst_value as i32)
+                                    .checked_div(operand as i32)
+                                    .unwrap_or(i32::MIN) as u32
+                            } else {
+                                0
+                            }
+                        }
+                        0x40 if insn.off == 0 => dst_value | operand,
+                        0x50 if insn.off == 0 => dst_value & operand,
+                        0x60 if insn.off == 0 => dst_value << (operand & 31),
+                        0x70 if insn.off == 0 => dst_value >> (operand & 31),
+                        0x80 if insn.off == 0 && source == SOURCE_K => dst_value.wrapping_neg(),
+                        0x90 if insn.off == 0 => {
+                            dst_value.checked_rem(operand).unwrap_or(dst_value)
+                        }
+                        0x90 if insn.off == 1 => {
+                            if operand != 0 {
+                                (dst_value as i32).checked_rem(operand as i32).unwrap_or(0) as u32
+                            } else {
+                                dst_value
+                            }
+                        }
+                        0xa0 if insn.off == 0 => dst_value ^ operand,
+                        0xb0 if source == SOURCE_X && matches!(insn.off, 8 | 16) => {
+                            if insn.off == 8 {
+                                operand as i8 as i32 as u32
+                            } else {
+                                operand as i16 as i32 as u32
+                            }
+                        }
+                        0xc0 if insn.off == 0 => ((dst_value as i32) >> (operand & 31)) as u32,
+
+                        _ => {
+                            return Err(VmError::BadOpcode {
+                                pc: here,
+                                opcode: insn.opcode,
+                            });
+                        }
+                    };
+                    u64::from(result) // widen the 32-bit result here
+                };
+
+                //Write result into dst
+                let r = usize::from(insn.dst);
+                match regs.get_mut(r) {
+                    Some(slot) if r != 10 => *slot = result64,
+                    Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: r }),
+                    None => return Err(VmError::InvalidRegister { pc: here, reg: r }),
+                };
+            }
+            // LD class: only lddw, the one instruction that takes two slots
+            0x00 => {
+                if insn.opcode != 0x18 || insn.src != 0 || insn.off != 0 {
+                    return Err(VmError::BadOpcode {
+                        pc: here,
+                        opcode: insn.opcode,
+                    });
+                }
+                // pc already points at the second slot. If lddw is the last slot, decode returns PcOutOfRange, and the ? passes that error on.
+                let second_slot = decode(program, pc)?;
+                if second_slot.opcode != 0
+                    || second_slot.dst != 0
+                    || second_slot.src != 0
+                    || second_slot.off != 0
+                {
+                    return Err(VmError::BadOpcode {
+                        pc: here,
+                        opcode: insn.opcode,
+                    });
+                }
+
+                pc = pc.wrapping_add(1);
+                // build the 64-bit value from insn.imm (low half) and second_slot.imm (high half).
+                let result: u64 =
+                    (u64::from(second_slot.imm as u32) << 32) | u64::from(insn.imm as u32);
+
+                //Write result into dst
+                let r = usize::from(insn.dst);
+                match regs.get_mut(r) {
+                    Some(slot) if r != 10 => *slot = result,
+                    Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: r }),
+                    None => return Err(VmError::InvalidRegister { pc: here, reg: r }),
+                };
+            }
+            // LDX class: loads
+            0x01 => {
+                let size: usize = match insn.opcode & 0x18 {
+                    0x00 => 4,
+                    0x08 => 2,
+                    0x10 => 1,
+                    0x18 => 8,
                     _ => {
                         return Err(VmError::BadOpcode {
                             pc: here,
@@ -331,13 +522,104 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                         });
                     }
                 };
-                //Write result into dst
+                let signed: bool = match insn.opcode & 0xe0 {
+                    0x60 => false,
+                    0x80 if matches!(size, 1 | 2 | 4) => true,
+                    _ => {
+                        return Err(VmError::BadOpcode {
+                            pc: here,
+                            opcode: insn.opcode,
+                        });
+                    }
+                };
+                // Extract value of src
+                let s = usize::from(insn.src);
+                let src_value: u64 = *regs
+                    .get(s)
+                    .ok_or(VmError::InvalidRegister { pc: here, reg: s })?;
+
+                let addr: u64 = src_value.wrapping_add_signed(insn.off as i64);
+                let slice = translate(mem, &mut stack, here, addr, size)?;
+                // slice can be 1, 2, 4 or 8 bytes long, but from_le_bytes needs a fixed size. So copy it into the start of an array of zeros.
+                let mut bytes = [0u8; 8];
+
+                bytes
+                    .get_mut(..slice.len())
+                    .ok_or(VmError::OutOfBounds { pc: here, addr })?
+                    .copy_from_slice(slice);
+
+                let value = u64::from_le_bytes(bytes);
+                let result: u64 = if signed {
+                    match size {
+                        1 => value as i8 as i64 as u64,
+                        2 => value as i16 as i64 as u64,
+                        4 => value as i32 as i64 as u64,
+                        _ => value,
+                    }
+                } else {
+                    value
+                };
                 let r = usize::from(insn.dst);
                 match regs.get_mut(r) {
-                    Some(slot) if r != 10 => *slot = u64::from(result),
+                    Some(slot) if r != 10 => *slot = result,
                     Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: r }),
                     None => return Err(VmError::InvalidRegister { pc: here, reg: r }),
                 };
+            }
+            // ST and STX classes: stores
+            0x02 | 0x03 => {
+                let size: usize = match insn.opcode & 0x18 {
+                    0x00 => 4,
+                    0x08 => 2,
+                    0x10 => 1,
+                    0x18 => 8,
+                    _ => {
+                        return Err(VmError::BadOpcode {
+                            pc: here,
+                            opcode: insn.opcode,
+                        });
+                    }
+                };
+                if insn.opcode & 0xe0 != 0x60 {
+                    return Err(VmError::BadOpcode {
+                        pc: here,
+                        opcode: insn.opcode,
+                    });
+                }
+
+                let value: u64 = match class {
+                    0x02 => insn.imm as u64,
+                    0x03 => {
+                        let s = usize::from(insn.src);
+
+                        *regs
+                            .get(s)
+                            .ok_or(VmError::InvalidRegister { pc: here, reg: s })?
+                    }
+                    _ => {
+                        return Err(VmError::BadOpcode {
+                            pc: here,
+                            opcode: insn.opcode,
+                        });
+                    }
+                };
+                let dst_value: u64 =
+                    *regs
+                        .get(usize::from(insn.dst))
+                        .ok_or(VmError::InvalidRegister {
+                            pc: here,
+                            reg: usize::from(insn.dst),
+                        })?;
+                let addr: u64 = dst_value.wrapping_add_signed(insn.off as i64);
+                let slice = translate(mem, &mut stack, here, addr, size)?;
+
+                let bytes = value.to_le_bytes();
+
+                slice.copy_from_slice(
+                    bytes
+                        .get(..slice.len())
+                        .ok_or(VmError::OutOfBounds { pc: here, addr })?,
+                );
             }
 
             _ => {
@@ -420,6 +702,215 @@ mod tests {
             0xb7, 0x04, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x05, 0x00, 0xfe, 0xff,
         ];
         assert_eq!(decode(&p, 1), Err(VmError::PcOutOfRange(1)));
+    }
+    #[test]
+    fn store_tests() {
+        // mov %r3, 0x1234, stxh [%r10-6], %r3, ldxb %r0, [%r10-5], exit
+        let p = [
+            0xb7, 0x03, 0x00, 0x00, 0x34, 0x12, 0x00, 0x00, 0x6b, 0x3a, 0xfa, 0xff, 0x00, 0x00,
+            0x00, 0x00, 0x71, 0xa0, 0xfb, 0xff, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0x12));
+        // stdw [%r10-16], -7, ldxdw %r0, [%r10-16], exit
+        let p = [
+            0x7a, 0x0a, 0xf0, 0xff, 0xf9, 0xff, 0xff, 0xff, 0x79, 0xa0, 0xf0, 0xff, 0x00, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0xffff_ffff_ffff_fff9));
+        // stx with invalid mode 0x80, exit
+        let invalid_store_mode_bytes = [
+            0x8b, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+
+        assert_eq!(
+            run(&invalid_store_mode_bytes, &mut [0u8; 8]),
+            Err(VmError::BadOpcode {
+                pc: 0,
+                opcode: 0x8b,
+            })
+        );
+   
+    }
+         #[test]
+        fn memory_error_tests() {
+            // 1. ldxdw %r0, [%r1+1], exit
+            // Read 8 bytes starting at position 1 of an 8-byte input.
+            let ldx_input_oob_bytes = [
+                0x79, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ];
+            assert_eq!(
+                run(&ldx_input_oob_bytes, &mut [0u8; 8]),
+                Err(VmError::OutOfBounds {
+                    pc: 0,
+                    addr: 0x4000_0000_0000_0001,
+                })
+            );
+
+            // 2. stb [%r10-513], 1, exit
+            // Write one byte below the beginning of the 512-byte stack.
+            let st_stack_oob_bytes = [
+                0x72, 0x0a, 0xff, 0xfd, 0x01, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ];
+            assert_eq!(
+                run(&st_stack_oob_bytes, &mut []),
+                Err(VmError::OutOfBounds {
+                    pc: 0,
+                    addr: 0x0f_ffff_ffff,
+                })
+            );
+
+            // 3. mov %r3, -1, ldxw %r0, [%r3+0], exit
+            // Read 4 bytes at u64::MAX: must reject without overflow panic.
+            let ldx_address_overflow_bytes = [
+                0xb7, 0x03, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x61, 0x30, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            assert_eq!(
+                run(&ldx_address_overflow_bytes, &mut []),
+                Err(VmError::OutOfBounds {
+                    pc: 1,
+                    addr: u64::MAX,
+                })
+            );
+
+            // 4. Invalid 64-bit sign-extending load (opcode 0x99), exit
+            // MEMSX supports only 1, 2 and 4-byte loads.
+            let ldx_invalid_signed_size_bytes = [
+                0x99, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ];
+            assert_eq!(
+                run(&ldx_invalid_signed_size_bytes, &mut [0u8; 8]),
+                Err(VmError::BadOpcode {
+                    pc: 0,
+                    opcode: 0x99,
+                })
+            );
+        }
+    #[test]
+    fn load_tests() {
+        let mut m = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
+        // ldxh %r0, [%r1+3], exit
+        let p = [
+            0x69, 0x10, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut m), Ok(0x5544));
+        // ldxsh %r0, [%r1+6], exit
+        let p = [
+            0x89, 0x10, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut m), Ok(0xffff_ffff_ffff_8877));
+    }
+    #[test]
+    fn translate_tests() {
+        let mut mem = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let mut stack = [0u8; STACK_SIZE];
+        stack[511] = 0xaa; // mark the last stack byte
+
+        // 1. First 8 bytes of the stack: positions 0 to 7
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0x10_0000_0000, 8),
+            Ok(&mut [0, 0, 0, 0, 0, 0, 0, 0][..])
+        );
+
+        // 2. r10 - 8, 8 bytes: stack positions 504 to 511
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0x10_0000_01f8, 8),
+            Ok(&mut [0, 0, 0, 0, 0, 0, 0, 0xaa][..])
+        );
+
+        // 3. r10 - 1, 1 byte: the last stack byte
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0x10_0000_01ff, 1),
+            Ok(&mut [0xaa][..])
+        );
+
+        // 4. r10 - 1, 8 bytes: only the first byte exists
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0x10_0000_01ff, 8),
+            Err(VmError::OutOfBounds {
+                pc: 0,
+                addr: 0x10_0000_01ff
+            })
+        );
+
+        // 5. r10, 1 byte: one past the end of the stack
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0x10_0000_0200, 1),
+            Err(VmError::OutOfBounds {
+                pc: 0,
+                addr: 0x10_0000_0200
+            })
+        );
+
+        // 6. One byte below the beginning of the stack
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0x0f_ffff_ffff, 1),
+            Err(VmError::OutOfBounds {
+                pc: 0,
+                addr: 0x0f_ffff_ffff
+            })
+        );
+
+        // 7. Invalid address: catches usize truncation on 32-bit systems
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0x11_0000_0000, 1),
+            Err(VmError::OutOfBounds {
+                pc: 0,
+                addr: 0x11_0000_0000
+            })
+        );
+
+        // 8. r1, 1 byte: first byte of input memory
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0x4000_0000_0000_0000, 1),
+            Ok(&mut [1][..])
+        );
+
+        // 9. r1 + 6, 4 bytes: memory positions 6 to 9
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0x4000_0000_0000_0006, 4),
+            Ok(&mut [7, 8, 9, 10][..])
+        );
+
+        // 10. r1 + 7, 4 bytes: memory position 10 does not exist
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0x4000_0000_0000_0007, 4),
+            Err(VmError::OutOfBounds {
+                pc: 0,
+                addr: 0x4000_0000_0000_0007
+            })
+        );
+
+        // 11. r1, 1 byte: empty input memory
+        assert_eq!(
+            translate(&mut [], &mut stack, 0, 0x4000_0000_0000_0000, 1),
+            Err(VmError::OutOfBounds {
+                pc: 0,
+                addr: 0x4000_0000_0000_0000
+            })
+        );
+
+        // 12. Null address, 8 bytes
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, 0, 8),
+            Err(VmError::OutOfBounds { pc: 0, addr: 0 })
+        );
+
+        // 13. Maximum address, 8 bytes: must reject without overflow panic
+        assert_eq!(
+            translate(&mut mem, &mut stack, 0, u64::MAX, 8),
+            Err(VmError::OutOfBounds {
+                pc: 0,
+                addr: u64::MAX
+            })
+        );
     }
     #[test]
     fn run_tests() {
@@ -513,6 +1004,358 @@ mod tests {
         assert_eq!(
             run(&ja_minus1, &mut []),
             Err(VmError::BudgetExceeded { pc: 0 })
+        );
+        // mov %r0, 25, mov %r1, 0, div32 %r0, %r1, exit
+        let div32_zero_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x3c, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&div32_zero_bytes, &mut []), Ok(0));
+
+        // mov %r0, 25, mov %r1, 0, div %r0, %r1, exit
+        let div64_zero_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x3f, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&div64_zero_bytes, &mut []), Ok(0));
+        // mov %r0, -7, mov %r1, 0, sdiv32 %r0, %r1, exit
+        let sdiv32_zero_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0xf9, 0xff, 0xff, 0xff, 0xb7, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x3c, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&sdiv32_zero_bytes, &mut []), Ok(0));
+
+        // mov %r0, -7, mov %r1, 0, sdiv %r0, %r1, exit
+        let sdiv64_zero_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0xf9, 0xff, 0xff, 0xff, 0xb7, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x3f, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&sdiv64_zero_bytes, &mut []), Ok(0));
+        // mov %r0, -7, mov %r1, 0, mod32 %r0, %r1, exit
+        let mod32_zero_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0xf9, 0xff, 0xff, 0xff, 0xb7, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x9c, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&mod32_zero_bytes, &mut []), Ok(0x0000_0000_ffff_fff9));
+
+        // mov %r0, -7, mov %r1, 0, mod %r0, %r1, exit
+        let mod64_zero_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0xf9, 0xff, 0xff, 0xff, 0xb7, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x9f, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&mod64_zero_bytes, &mut []), Ok(0xffff_ffff_ffff_fff9));
+        // mov %r0, -7, mov %r1, 0, smod32 %r0, %r1, exit
+        let smod32_zero_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0xf9, 0xff, 0xff, 0xff, 0xb7, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x9c, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&smod32_zero_bytes, &mut []), Ok(0x0000_0000_ffff_fff9));
+
+        // mov %r0, -7, mov %r1, 0, smod %r0, %r1, exit
+        let smod64_zero_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0xf9, 0xff, 0xff, 0xff, 0xb7, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x9f, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&smod64_zero_bytes, &mut []), Ok(0xffff_ffff_ffff_fff9));
+        // mov %r0, -2147483648, sdiv32 %r0, -1, exit
+        let sdiv32_overflow_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x34, 0x00, 0x01, 0x00, 0xff, 0xff,
+            0xff, 0xff, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&sdiv32_overflow_bytes, &mut []),
+            Ok(0x0000_0000_8000_0000)
+        );
+
+        // mov %r0, 1, lsh %r0, 63, sdiv %r0, -1, exit
+        let sdiv64_overflow_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x3f, 0x00,
+            0x00, 0x00, 0x37, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&sdiv64_overflow_bytes, &mut []),
+            Ok(0x8000_0000_0000_0000)
+        );
+        // mov %r0, -2147483648, smod32 %r0, -1, exit
+        let smod32_overflow_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x94, 0x00, 0x01, 0x00, 0xff, 0xff,
+            0xff, 0xff, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&smod32_overflow_bytes, &mut []), Ok(0));
+
+        // mov %r0, 1, lsh %r0, 63, smod %r0, -1, exit
+        let smod64_overflow_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x3f, 0x00,
+            0x00, 0x00, 0x97, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&smod64_overflow_bytes, &mut []), Ok(0));
+        // mov %r0, -17, smod32 %r0, 5, exit
+        let smod32_negative_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0xef, 0xff, 0xff, 0xff, 0x94, 0x00, 0x01, 0x00, 0x05, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&smod32_negative_bytes, &mut []),
+            Ok(0x0000_0000_ffff_fffe)
+        );
+
+        // mov %r0, -17, smod %r0, 5, exit
+        let smod64_negative_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0xef, 0xff, 0xff, 0xff, 0x97, 0x00, 0x01, 0x00, 0x05, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&smod64_negative_bytes, &mut []),
+            Ok(0xffff_ffff_ffff_fffe)
+        );
+        // mov %r0, 0x11223344, lsh %r0, 32, or %r0, 0x55667788, endle %r0, 32, exit
+        let le32_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0x67, 0x00, 0x00, 0x00, 0x20, 0x00,
+            0x00, 0x00, 0x47, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55, 0xd4, 0x00, 0x00, 0x00,
+            0x20, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&le32_bytes, &mut []), Ok(0x0000_0000_5566_7788));
+
+        // mov %r0, 0x11223344, lsh %r0, 32, or %r0, 0x55667788, endle %r0, 64, exit
+        let le64_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0x67, 0x00, 0x00, 0x00, 0x20, 0x00,
+            0x00, 0x00, 0x47, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55, 0xd4, 0x00, 0x00, 0x00,
+            0x40, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&le64_bytes, &mut []), Ok(0x1122_3344_5566_7788));
+        // mov %r0, 0x11223344, lsh %r0, 32, or %r0, 0x55667788, endbe %r0, 32, exit
+        let be32_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0x67, 0x00, 0x00, 0x00, 0x20, 0x00,
+            0x00, 0x00, 0x47, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55, 0xdc, 0x00, 0x00, 0x00,
+            0x20, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&be32_bytes, &mut []), Ok(0x0000_0000_8877_6655));
+
+        // mov %r0, 0x11223344, lsh %r0, 32, or %r0, 0x55667788, endbe %r0, 64, exit
+        let be64_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0x67, 0x00, 0x00, 0x00, 0x20, 0x00,
+            0x00, 0x00, 0x47, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55, 0xdc, 0x00, 0x00, 0x00,
+            0x40, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&be64_bytes, &mut []), Ok(0x8877_6655_4433_2211));
+        // mov %r0, 0x11223344, lsh %r0, 32, or %r0, 0x55667788, bswap %r0, 32, exit
+        let bswap32_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0x67, 0x00, 0x00, 0x00, 0x20, 0x00,
+            0x00, 0x00, 0x47, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55, 0xd7, 0x00, 0x00, 0x00,
+            0x20, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&bswap32_bytes, &mut []), Ok(0x0000_0000_8877_6655));
+
+        // mov %r0, 0x11223344, lsh %r0, 32, or %r0, 0x55667788, bswap %r0, 64, exit
+        let bswap64_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0x67, 0x00, 0x00, 0x00, 0x20, 0x00,
+            0x00, 0x00, 0x47, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55, 0xd7, 0x00, 0x00, 0x00,
+            0x40, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&bswap64_bytes, &mut []), Ok(0x8877_6655_4433_2211));
+        // mov %r0, 0x11223344, bswap %r0, 24, exit
+        let bswap_invalid_width_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0xd7, 0x00, 0x00, 0x00, 0x18, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&bswap_invalid_width_bytes, &mut []),
+            Err(VmError::BadOpcode {
+                pc: 1,
+                opcode: 0xd7
+            })
+        );
+        // mov %r0, 0x11223344, endle %r0, 16, exit
+        let le16_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0xd4, 0x00, 0x00, 0x00, 0x10, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&le16_bytes, &mut []), Ok(0x3344));
+        // mov %r0, 0x11223344, endbe %r0, 16, exit
+        let be16_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0xdc, 0x00, 0x00, 0x00, 0x10, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&be16_bytes, &mut []), Ok(0x4433));
+        // mov %r0, 0x11223344, bswap %r0, 16, exit
+        let bswap16_bytes = [
+            0xb7, 0x00, 0x00, 0x00, 0x44, 0x33, 0x22, 0x11, 0xd7, 0x00, 0x00, 0x00, 0x10, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&bswap16_bytes, &mut []), Ok(0x4433));
+        // lddw %r3, 0x1f2e3d4cdb6a7988, mov %r0, %r3, exit
+        let lddw_sign_bytes = [
+            0x18, 0x03, 0x00, 0x00, 0x88, 0x79, 0x6a, 0xdb, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0xbf, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&lddw_sign_bytes, &mut []), Ok(0x1f2e_3d4c_db6a_7988));
+        // lddw %r3, 0x1f2e3d4c5b6a7988 (malformed second slot), mov %r0, %r3, exit
+        let lddw_invalid_source_bytes = [
+            0x18, 0x03, 0x00, 0x00, 0x88, 0x79, 0x6a, 0x5b, 0x00, 0x10, 0x00, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0xbf, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&lddw_invalid_source_bytes, &mut []),
+            Err(VmError::BadOpcode {
+                pc: 0,
+                opcode: 0x18
+            })
+        );
+        // lddw %r3, 0x1f2e3d4c5b6a7988, mov %r0, %r3, exit
+        let lddw_bytes = [
+            0x18, 0x03, 0x00, 0x00, 0x88, 0x79, 0x6a, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0xbf, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&lddw_bytes, &mut []), Ok(0x1f2e_3d4c_5b6a_7988));
+        // lddw %r3, 0x1f2e3d4c5b6a7988 (invalid second opcode), mov %r0, %r3, exit
+        let lddw_invalid_opcode_bytes = [
+            0x18, 0x03, 0x00, 0x00, 0x88, 0x79, 0x6a, 0x5b, 0x01, 0x00, 0x00, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0xbf, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&lddw_invalid_opcode_bytes, &mut []),
+            Err(VmError::BadOpcode {
+                pc: 0,
+                opcode: 0x18
+            })
+        );
+        // lddw %r3, 0x1f2e3d4c5b6a7988 (invalid second dst), mov %r0, %r3, exit
+        let lddw_invalid_dst_bytes = [
+            0x18, 0x03, 0x00, 0x00, 0x88, 0x79, 0x6a, 0x5b, 0x00, 0x01, 0x00, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0xbf, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&lddw_invalid_dst_bytes, &mut []),
+            Err(VmError::BadOpcode {
+                pc: 0,
+                opcode: 0x18
+            })
+        );
+        // lddw %r3, 0x1f2e3d4c5b6a7988 (invalid second off), mov %r0, %r3, exit
+        let lddw_invalid_off_bytes = [
+            0x18, 0x03, 0x00, 0x00, 0x88, 0x79, 0x6a, 0x5b, 0x00, 0x00, 0x01, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0xbf, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&lddw_invalid_off_bytes, &mut []),
+            Err(VmError::BadOpcode {
+                pc: 0,
+                opcode: 0x18
+            })
+        );
+        // 1. lddw %r3, 0x1f2e3d4c5b6a7988 (missing second slot)
+        let lddw_truncated_bytes = [0x18, 0x03, 0x00, 0x00, 0x88, 0x79, 0x6a, 0x5b];
+        assert_eq!(
+            run(&lddw_truncated_bytes, &mut []),
+            Err(VmError::PcOutOfRange(1))
+        );
+
+        // 2. lddw %r10, 0x1f2e3d4c5b6a7988, exit
+        let lddw_readonly_reg_bytes = [
+            0x18, 0x0a, 0x00, 0x00, 0x88, 0x79, 0x6a, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&lddw_readonly_reg_bytes, &mut []),
+            Err(VmError::ReadOnlyRegister { pc: 0, reg: 10 })
+        );
+        // 3. lddw %r11, 0x1f2e3d4c5b6a7988, exit
+        let lddw_invalid_reg_bytes = [
+            0x18, 0x0b, 0x00, 0x00, 0x88, 0x79, 0x6a, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&lddw_invalid_reg_bytes, &mut []),
+            Err(VmError::InvalidRegister { pc: 0, reg: 11 })
+        );
+
+        // 4. ja +1, lddw %r3, 0x1f2e3d4c5b6a7988, mov %r0, %r3, exit
+        // Jump directly into the second slot of LDDW
+        let lddw_invalid_jump_bytes = [
+            0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x03, 0x00, 0x00, 0x88, 0x79,
+            0x6a, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x3d, 0x2e, 0x1f, 0xbf, 0x30, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&lddw_invalid_jump_bytes, &mut []),
+            Err(VmError::BadOpcode {
+                pc: 2,
+                opcode: 0x00
+            })
+        );
+
+        // 5. lddw %r3, 0xffffffffffffffff, mov %r0, %r3, exit
+        let lddw_all_bits_bytes = [
+            0x18, 0x03, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
+            0xff, 0xff, 0xbf, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&lddw_all_bits_bytes, &mut []), Ok(u64::MAX));
+
+        // 6. mov %r3, 42, lddw %r3, 0, mov %r0, %r3, exit
+        let lddw_zero_bytes = [
+            0xb7, 0x03, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x18, 0x03, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbf, 0x30, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&lddw_zero_bytes, &mut []), Ok(0));
+
+        // 7. Malformed LDDW: slot 0 opcode = 0x10 instead of 0x18
+        let lddw_invalid_first_opcode_bytes = [
+            0x10, 0x03, 0x00, 0x00, 0x88, 0x79, 0x6a, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0xbf, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&lddw_invalid_first_opcode_bytes, &mut []),
+            Err(VmError::BadOpcode {
+                pc: 0,
+                opcode: 0x10
+            })
+        );
+
+        // 8. Malformed LDDW: slot 0 src = 1 instead of 0
+        let lddw_invalid_first_src_bytes = [
+            0x18, 0x13, 0x00, 0x00, 0x88, 0x79, 0x6a, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0xbf, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&lddw_invalid_first_src_bytes, &mut []),
+            Err(VmError::BadOpcode {
+                pc: 0,
+                opcode: 0x18
+            })
+        );
+
+        // 9. Malformed LDDW: slot 0 off = 1 instead of 0
+        let lddw_invalid_first_off_bytes = [
+            0x18, 0x03, 0x01, 0x00, 0x88, 0x79, 0x6a, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x3d,
+            0x2e, 0x1f, 0xbf, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&lddw_invalid_first_off_bytes, &mut []),
+            Err(VmError::BadOpcode {
+                pc: 0,
+                opcode: 0x18
+            })
         );
     }
     // Expected values come from:

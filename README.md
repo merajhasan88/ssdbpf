@@ -7,7 +7,8 @@ host can send eBPF programs to the drive and have them run next to the data. Thi
 Programs command set (TP4091).
 
 **Status: early development.** The project is being built in stages. Stage 0 is complete; stage 1, an eBPF
-interpreter, is in progress and doesn't run eBPF programs yet.
+interpreter, is in progress: it runs eBPF programs that use arithmetic, jumps and memory, but not yet function calls
+or atomic operations.
 
 ## Stage 0: RISC-V warm-up (complete)
 
@@ -66,16 +67,23 @@ message asking for the RISC-V target.
 - **The interpreter library** (`src/lib.rs`, crate name `ebpf`): it uses no standard library, so it can also run on a
   microcontroller, contains no `unsafe` code, and is built with strict lints against unchecked arithmetic and
   indexing. It decodes eBPF instructions in the format of RFC 9669 and executes:
-  - **arithmetic:** add, subtract, or, and, xor, shifts, arithmetic shift right, negate and move, in both 64-bit and
-    32-bit forms, with an immediate or a register as the operand;
-  - **64-bit multiply, divide and remainder,** unsigned and signed, following RFC 9669: division by zero gives 0, a
-    remainder by zero leaves the register unchanged, and the one signed overflow (the most negative number divided
-    by -1) gives the result the conformance suite expects; plus the sign-extending move (8, 16 or 32 bits);
+  - **arithmetic:** add, subtract, multiply, or, and, xor, shifts, arithmetic shift right, negate and move, in both
+    64-bit and 32-bit forms, with an immediate or a register as the operand; plus the sign-extending moves;
+  - **divide and remainder,** 64-bit and 32-bit, unsigned and signed, following RFC 9669: division by zero gives 0, a
+    remainder by zero leaves the register's value unchanged (the 32-bit form still clears the upper half), and the one
+    signed overflow (the most negative number divided by -1) gives the result the conformance suite expects;
+  - **byte swaps:** to little-endian, to big-endian, and unconditional, on 16, 32 or 64 bits;
   - **jumps:** the unconditional jump and all eleven conditional jumps, comparing either all 64 bits or the low 32,
-    signed or unsigned, against an immediate or a register.
+    signed or unsigned, against an immediate or a register;
+  - **64-bit constants** (`lddw`), the one instruction that takes two slots;
+  - **loads and stores** of 1, 2, 4 or 8 bytes, including the sign-extending loads.
 
-  Register numbers and jump targets are checked, r10 (the frame pointer) can't be written, and an instruction budget
-  stops runaway programs; any of these problems ends the run with an error, never a crash.
+  A program can reach two regions of memory: its input and a 512-byte stack, which starts out as zeros. Both have fixed
+  addresses of the interpreter's own choosing, so a program never sees a real host address. Every access is translated
+  and checked by one function, and all of its bytes must lie inside one region.
+
+  Register numbers, jump targets and memory addresses are checked, r10 (the frame pointer) can't be written, and an
+  instruction budget stops runaway programs; any of these problems ends the run with an error, never a crash.
 - **A conformance plugin** (`src/bin/conformance_plugin.rs`): the small program that the
   [bpf_conformance](https://github.com/Alan-Jowett/bpf_conformance) test suite starts for each test. It reads the
   program as hex text on stdin and the test's memory as its first argument, runs the interpreter, and prints r0 in
@@ -103,9 +111,8 @@ cargo test
 ./conformance.sh add        # a single test (tests/add.data), with the runner's debug output
 ```
 
-The interpreter currently passes 143 of the 312 tests: the ones that use only the instructions above. The rest
-need the 32-bit forms of multiply and divide, byte swaps, memory access, calls or atomic operations, which come
-next; until then those tests stop with an "invalid opcode" error.
+The interpreter currently passes 275 of the 312 tests: the ones that use only the instructions above. The rest need
+function calls or atomic operations, which come next; until then those tests stop with an "invalid opcode" error.
 
 ## Plan
 
