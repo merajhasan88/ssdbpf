@@ -6,9 +6,9 @@ An eBPF runtime for NVMe computational storage, written in Rust.
 host can send eBPF programs to the drive and have them run next to the data. This follows the NVMe Computational
 Programs command set (TP4091).
 
-**Status: early development.** The project is being built in stages. Stage 0 is complete; stage 1, an eBPF
-interpreter, is in progress: it runs eBPF programs that use arithmetic, jumps and memory, but not yet function calls
-or atomic operations.
+**Status: early development.** The project is being built in stages. Stages 0 and 1 are complete: the RISC-V warm-up,
+and an eBPF interpreter that passes all 312 tests that the bpf_conformance suite runs by default. The verifier and the
+JIT don't exist yet.
 
 ## Stage 0: RISC-V warm-up (complete)
 
@@ -60,7 +60,7 @@ cargo run --target riscv64gc-unknown-linux-gnu
 This prints the result computed by the generated code, 41. A plain `cargo run` on a non-RISC-V machine stops with a
 message asking for the RISC-V target.
 
-## Stage 1: an eBPF interpreter (in progress)
+## Stage 1: an eBPF interpreter (complete)
 
 `stage1/` holds two parts:
 
@@ -76,18 +76,24 @@ message asking for the RISC-V target.
   - **jumps:** the unconditional jump and all eleven conditional jumps, comparing either all 64 bits or the low 32,
     signed or unsigned, against an immediate or a register;
   - **64-bit constants** (`lddw`), the one instruction that takes two slots;
-  - **loads and stores** of 1, 2, 4 or 8 bytes, including the sign-extending loads.
+  - **loads and stores** of 1, 2, 4 or 8 bytes, including the sign-extending loads;
+  - **function calls** inside the program, up to 8 deep, and one helper function, which the conformance tests need;
+  - **atomic operations** on 4 or 8 bytes: add, or, and, xor (each with or without returning the old value), exchange, and
+    compare-and-exchange.
 
-  A program can reach two regions of memory: its input and a 512-byte stack, which starts out as zeros. Both have fixed
-  addresses of the interpreter's own choosing, so a program never sees a real host address. Every access is translated
-  and checked by one function, and all of its bytes must lie inside one region.
+  A program can reach two regions of memory: its input and its stack, which starts out as zeros. Every function has a
+  512-byte stack of its own. Both regions have fixed addresses of the interpreter's own choosing, so a program never sees
+  a real host address. Every access is translated and checked by one function, and all of its bytes must lie inside one
+  region.
 
-  Register numbers, jump targets and memory addresses are checked, r10 (the frame pointer) can't be written, and an
-  instruction budget stops runaway programs; any of these problems ends the run with an error, never a crash.
+  Register numbers, jump targets and memory addresses are checked, r10 (the frame pointer) can't be written, and a
+  program is stopped after 10,000 instructions; any of these problems ends the run with an error, never a crash.
 - **A conformance plugin** (`src/bin/conformance_plugin.rs`): the small program that the
   [bpf_conformance](https://github.com/Alan-Jowett/bpf_conformance) test suite starts for each test. It reads the
   program as hex text on stdin and the test's memory as its first argument, runs the interpreter, and prints r0 in
   hex.
+
+[`stage1/NOTES.md`](stage1/NOTES.md) explains the design: the memory layout, the stacks, the call depth and the limits.
 
 ### Running the conformance tests
 
@@ -111,8 +117,8 @@ cargo test
 ./conformance.sh add        # a single test (tests/add.data), with the runner's debug output
 ```
 
-The interpreter currently passes 275 of the 312 tests: the ones that use only the instructions above. The rest need
-function calls or atomic operations, which come next; until then those tests stop with an "invalid opcode" error.
+The interpreter passes all 312 tests. The runner leaves out two groups of instructions by default, and the interpreter doesn't
+support them: calls to an address held in a register (`callx`), and the old packet-access instructions.
 
 ## Plan
 

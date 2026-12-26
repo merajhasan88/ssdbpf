@@ -1,4 +1,4 @@
-//! An eBPF interpreter (RFC 9669). Task 2, stage 1.
+//! An eBPF interpreter (RFC 9669).
 //!
 //! `no_std`: this library uses only `core`, so it builds for the Pico 2 as well as the laptop.
 //! It must never panic and never use `unsafe`, whatever bytes it is given.
@@ -22,19 +22,21 @@ const STACK_BASE: u64 = 0x10_0000_0000;
 const INPUT_BASE: u64 = 0x4000_0000_0000_0000;
 /// Bytes of stack.
 const STACK_SIZE: usize = 512;
+const MAX_FRAMES: usize = 8;
+/// Bytes for main's stack, plus one more stack for each call in progress.
+const ALL_STACKS: usize = STACK_SIZE * (MAX_FRAMES + 1);
 
-/// What can go wrong while running a program. Add variants as you need them;
-/// each should carry enough detail (for example the program counter) to find the problem.
+/// What can go wrong while running a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmError {
     /// The program counter left the program (for example: no `exit` at the end).
     PcOutOfRange(usize),
-    /// An opcode this interpreter doesn't implement (yet).
+    /// An opcode this interpreter doesn't implement.
     BadOpcode {
         pc: usize,
         opcode: u8,
     },
-    // TODO: more variants as the milestones need them.
+
     InvalidRegister {
         pc: usize,
         reg: usize,
@@ -54,9 +56,17 @@ pub enum VmError {
         pc: usize,
         addr: u64,
     },
+    /// More calls in progress than there is room for in `frames`.
+    TooManyCalls {
+        pc: usize,
+    },
+    /// The program called a helper that this interpreter doesn't have.
+    UnknownHelper {
+        pc: usize,
+        id: i32,
+    },
 }
 
-// TODO (milestone 1): implement `core::fmt::Display` for `VmError` (as in Task 1: use `core::fmt`).
 /// Display for VmError
 impl fmt::Display for VmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -86,6 +96,15 @@ impl fmt::Display for VmError {
                     "Out-of-bounds memory access at PC {pc}: address 0x{addr:016x}"
                 )
             }
+            VmError::TooManyCalls { pc } => {
+                write!(
+                    f,
+                    "More calls in progress than there is room for in frames. At PC: {pc}"
+                )
+            }
+            VmError::UnknownHelper { pc, id } => {
+                write!(f, "Unknown helper function ID {id} at PC {pc}")
+            }
         }
     }
 }
@@ -98,6 +117,13 @@ struct Insn {
     src: u8,
     off: i16,
     imm: i32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Frame {
+    return_pc: usize,
+    saved: [u64; 4],
+    saved_r10: u64,
 }
 
 /// Decodes the instruction at index `pc` (instruction `pc` starts at byte `pc * 8`).
@@ -188,7 +214,7 @@ fn translate<'a>(
 
 /// Runs `program` (raw eBPF bytes, little-endian) with `mem` as its input memory, and returns r0.
 ///
-/// Conventions used by the bpf_conformance tests (see the study guide):
+/// Conventions used by the bpf_conformance tests:
 /// - r2 holds the length of `mem` in bytes when the program starts
 /// - r0 at `exit` is the program's result
 pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
@@ -201,9 +227,11 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
     regs[2] = mem.len() as u64;
     regs[1] = INPUT_BASE;
     regs[10] = STACK_BASE.wrapping_add(STACK_SIZE as u64);
-    let mut stack = [0u8; STACK_SIZE];
+    let mut stack = [0u8; ALL_STACKS];
 
     let mut pc: usize = 0;
+    let mut frames = [Frame::default(); MAX_FRAMES];
+    let mut depth: usize = 0;
     for _ in 0..budget {
         let insn = decode(program, pc)?;
         let class = insn.opcode & 0x07;
@@ -211,6 +239,8 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
         let code = insn.opcode & 0xf0;
         let here = pc;
         pc = pc.wrapping_add(1);
+        // bytes of stack in use: main's part, plus one for each call in progress
+        let in_use: usize = STACK_SIZE.wrapping_mul(depth.wrapping_add(1));
         match class {
             //64-bit and 32-bit JMP
             0x05 | 0x06 => {
@@ -218,8 +248,82 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                 let wide = class == 0x05; // true for JMP, false for JMP32
                 // EXIT handling
                 if wide && code == 0x90 && source == SOURCE_K {
-                    return Ok(regs[0]);
+                    // no call in progress: the program itself ends
+                    if depth == 0 {
+                        return Ok(regs[0]);
+                    }
+
+                    depth = depth.wrapping_sub(1);
+
+                    // read the newest note: the frame at position `depth`
+                    let frame: Frame = *frames
+                        .get(depth)
+                        .ok_or(VmError::TooManyCalls { pc: here })?;
+
+                    // put r6, r7, r8, r9 and r10 back
+                    regs[6] = frame.saved[0];
+                    regs[7] = frame.saved[1];
+                    regs[8] = frame.saved[2];
+                    regs[9] = frame.saved[3];
+                    regs[10] = frame.saved_r10;
+
+                    pc = frame.return_pc;
+
+                    continue;
                 }
+
+                // CALL handling
+                if wide && code == 0x80 && source == SOURCE_K {
+                    // a helper: a ready-made function that runs right here
+                    if insn.src == 0 {
+                        if insn.imm != 5 {
+                            return Err(VmError::UnknownHelper {
+                                pc: here,
+                                id: insn.imm,
+                            });
+                        }
+
+                        regs[0] = regs[1];
+
+                        if regs[0] == 0 {
+                            return Ok(regs[0]);
+                        }
+
+                        continue;
+                    }
+                    // only calls to a function in this program, any other kind of call isn't supported
+                    if insn.src != 1 {
+                        return Err(VmError::BadOpcode {
+                            pc: here,
+                            opcode: insn.opcode,
+                        });
+                    }
+
+                    let frame = Frame {
+                        return_pc: pc,
+                        saved: [regs[6], regs[7], regs[8], regs[9]],
+                        saved_r10: regs[10],
+                    };
+
+                    match frames.get_mut(depth) {
+                        Some(slot) => *slot = frame,
+                        None => return Err(VmError::TooManyCalls { pc: here }),
+                    };
+
+                    depth = depth.wrapping_add(1);
+
+                    regs[10] = regs[10].wrapping_add(STACK_SIZE as u64);
+
+                    pc = i64::try_from(pc)
+                        .ok() // usize -> i64     (None if too big)
+                        .and_then(|p| p.checked_add(i64::from(insn.imm))) // add              (None on overflow)
+                        .and_then(|t| usize::try_from(t).ok())
+                        .ok_or(VmError::PcOutOfRange(here))?; // i64 -> usize     (None if below 0)
+
+                    // the jump is done: go straight to the next instruction
+                    continue;
+                }
+
                 // how far to jump? 0x00 is JA and delta is imm in case of JMP32 and JA, and off in case of JMP and other conditional jumps of JMP32
                 let delta: i64 = if !wide && code == 0x00 {
                     i64::from(insn.imm)
@@ -539,7 +643,11 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                     .ok_or(VmError::InvalidRegister { pc: here, reg: s })?;
 
                 let addr: u64 = src_value.wrapping_add_signed(insn.off as i64);
-                let slice = translate(mem, &mut stack, here, addr, size)?;
+                // the first `in_use` bytes of `stack`
+                let used_stack = stack
+                    .get_mut(..in_use)
+                    .ok_or(VmError::OutOfBounds { pc: here, addr })?;
+                let slice = translate(mem, used_stack, here, addr, size)?;
                 // slice can be 1, 2, 4 or 8 bytes long, but from_le_bytes needs a fixed size. So copy it into the start of an array of zeros.
                 let mut bytes = [0u8; 8];
 
@@ -566,6 +674,102 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                     None => return Err(VmError::InvalidRegister { pc: here, reg: r }),
                 };
             }
+
+            // STX class, mode 0xc0: atomics
+            0x03 if insn.opcode & 0xe0 == 0xc0 => {
+                // atomics come in two sizes only: 4 and 8 bytes
+                let size: usize = match insn.opcode & 0x18 {
+                    0x00 => 4,
+                    0x18 => 8,
+                    _ => {
+                        return Err(VmError::BadOpcode {
+                            pc: here,
+                            opcode: insn.opcode,
+                        });
+                    }
+                };
+
+                // the value in register src
+                let s = usize::from(insn.src);
+                let value: u64 = *regs
+                    .get(s)
+                    .ok_or(VmError::InvalidRegister { pc: here, reg: s })?;
+                // the address: the value in register dst (r10), plus insn.off
+                let dst_value: u64 =
+                    *regs
+                        .get(usize::from(insn.dst))
+                        .ok_or(VmError::InvalidRegister {
+                            pc: here,
+                            reg: usize::from(insn.dst),
+                        })?;
+                let addr: u64 = dst_value.wrapping_add_signed(insn.off as i64);
+
+                let used_stack = stack
+                    .get_mut(..in_use)
+                    .ok_or(VmError::OutOfBounds { pc: here, addr })?;
+                let slice = translate(mem, used_stack, here, addr, size)?;
+
+                // the number that is in memory now
+                let mut bytes = [0u8; 8];
+
+                bytes
+                    .get_mut(..slice.len())
+                    .ok_or(VmError::OutOfBounds { pc: here, addr })?
+                    .copy_from_slice(slice);
+
+                let old: u64 = u64::from_le_bytes(bytes);
+
+                // the new number, from `old` and `value`
+                // accepts plain and fetch atomic with | condition
+                let new: u64 = match insn.imm {
+                    0x00 | 0x01 => old.wrapping_add(value), // add
+                    0x40 | 0x41 => old | value,             // or
+                    0x50 | 0x51 => old & value,             // and
+                    0xa0 | 0xa1 => old ^ value,             // xor
+                    0xe1 => value,
+                    // cmpxchg: swap only if memory holds the expected number
+                    0xf1 => {
+                        // the expected number, from r0
+                        let r0 = *regs
+                            .first()
+                            .ok_or(VmError::InvalidRegister { pc: here, reg: 0 })?;
+
+                        let expected: u64 = if size == 4 { r0 as u32 as u64 } else { r0 };
+                        // what memory holds afterwards: one number if
+                        //         `old` equals `expected`, another if it doesn't
+                        if old == expected { value } else { old }
+                    }
+                    _ => {
+                        return Err(VmError::BadOpcode {
+                            pc: here,
+                            opcode: insn.opcode,
+                        });
+                    }
+                };
+
+                // put `new` into memory
+                let new_memory = new.to_le_bytes();
+
+                slice.copy_from_slice(
+                    new_memory
+                        .get(..slice.len())
+                        .ok_or(VmError::OutOfBounds { pc: here, addr })?,
+                );
+                // fetch: the lowest bit of imm is 1
+                if insn.imm == 0xf1 {
+                    // put `old` into r0
+                    regs[0] = old;
+                } else if insn.imm & 0x01 != 0 {
+                    // write `old` into register src
+
+                    match regs.get_mut(s) {
+                        Some(slot) if s != 10 => *slot = old,
+                        Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: s }),
+                        None => return Err(VmError::InvalidRegister { pc: here, reg: s }),
+                    };
+                }
+            }
+
             // ST and STX classes: stores
             0x02 | 0x03 => {
                 let size: usize = match insn.opcode & 0x18 {
@@ -611,7 +815,11 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                             reg: usize::from(insn.dst),
                         })?;
                 let addr: u64 = dst_value.wrapping_add_signed(insn.off as i64);
-                let slice = translate(mem, &mut stack, here, addr, size)?;
+                // the first `in_use` bytes of `stack`
+                let used_stack = stack
+                    .get_mut(..in_use)
+                    .ok_or(VmError::OutOfBounds { pc: here, addr })?;
+                let slice = translate(mem, used_stack, here, addr, size)?;
 
                 let bytes = value.to_le_bytes();
 
@@ -704,6 +912,242 @@ mod tests {
         assert_eq!(decode(&p, 1), Err(VmError::PcOutOfRange(1)));
     }
     #[test]
+    fn atomic_xchg_tests() {
+        // stdw [%r10-8], 10, mov %r1, 3, lock xchg [%r10-8], %r1
+        // ldxdw %r0, [%r10-8], lsh %r0, 8, or %r0, %r1, exit
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0x0a, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x00, 0xdb, 0x1a, 0xf8, 0xff, 0xe1, 0x00, 0x00, 0x00, 0x79, 0xa0, 0xf8, 0xff,
+            0x00, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x4f, 0x10,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0x030a));
+    }
+    #[test]
+    fn atomic_cmpxchg_tests() {
+        // each program ends by packing three numbers into r0: r0, memory, r1
+        // stdw [%r10-8], 5, mov %r0, 5, mov %r1, 9, lock cmpxchg [%r10-8], %r1
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0x05, 0x00, 0x00, 0x00, 0xb7, 0x00, 0x00, 0x00, 0x05, 0x00,
+            0x00, 0x00, 0xb7, 0x01, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0xdb, 0x1a, 0xf8, 0xff,
+            0xf1, 0x00, 0x00, 0x00, 0x79, 0xa2, 0xf8, 0xff, 0x00, 0x00, 0x00, 0x00, 0x67, 0x00,
+            0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x4f, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x67, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x4f, 0x10, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0x05_09_09));
+        // the same, but with mov %r0, 4
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0x05, 0x00, 0x00, 0x00, 0xb7, 0x00, 0x00, 0x00, 0x04, 0x00,
+            0x00, 0x00, 0xb7, 0x01, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0xdb, 0x1a, 0xf8, 0xff,
+            0xf1, 0x00, 0x00, 0x00, 0x79, 0xa2, 0xf8, 0xff, 0x00, 0x00, 0x00, 0x00, 0x67, 0x00,
+            0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x4f, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x67, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x4f, 0x10, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0x05_05_09));
+        // the same, but with lddw %r0, 0x100000005 and lock cmpxchg32
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0x05, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x05, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00,
+            0x09, 0x00, 0x00, 0x00, 0xc3, 0x1a, 0xf8, 0xff, 0xf1, 0x00, 0x00, 0x00, 0x79, 0xa2,
+            0xf8, 0xff, 0x00, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x4f, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0x4f, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0x05_09_09));
+        // the same, but with lddw %r0, 0x100000005 and lock cmpxchg
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0x05, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x05, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00,
+            0x09, 0x00, 0x00, 0x00, 0xdb, 0x1a, 0xf8, 0xff, 0xf1, 0x00, 0x00, 0x00, 0x79, 0xa2,
+            0xf8, 0xff, 0x00, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x4f, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0x4f, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0x05_05_09));
+    }
+    #[test]
+    fn atomic_fetch_tests() {
+        // stdw [%r10-8], 10, mov %r1, 3, lock fetch add [%r10-8], %r1
+        // ldxdw %r0, [%r10-8], lsh %r0, 8, or %r0, %r1, exit
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0x0a, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x00, 0xdb, 0x1a, 0xf8, 0xff, 0x01, 0x00, 0x00, 0x00, 0x79, 0xa0, 0xf8, 0xff,
+            0x00, 0x00, 0x00, 0x00, 0x67, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x4f, 0x10,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0x0d0a));
+        // stw [%r10-8], -5, mov %r1, 2, lock fetch add32 [%r10-8], %r1, mov %r0, %r1, exit
+        let p = [
+            0x62, 0x0a, 0xf8, 0xff, 0xfb, 0xff, 0xff, 0xff, 0xb7, 0x01, 0x00, 0x00, 0x02, 0x00,
+            0x00, 0x00, 0xc3, 0x1a, 0xf8, 0xff, 0x01, 0x00, 0x00, 0x00, 0xbf, 0x10, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0xffff_fffb));
+        // stdw [%r10-8], 10, lock fetch add [%r10-8], %r10, exit
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0x0a, 0x00, 0x00, 0x00, 0xdb, 0xaa, 0xf8, 0xff, 0x01, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&p, &mut []),
+            Err(VmError::ReadOnlyRegister { pc: 1, reg: 10 })
+        );
+    }
+    #[test]
+    fn atomic_tests() {
+        // stdw [%r10-8], 10, mov %r1, 3, lock add [%r10-8], %r1, ldxdw %r0, [%r10-8], exit
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0x0a, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x00, 0xdb, 0x1a, 0xf8, 0xff, 0x00, 0x00, 0x00, 0x00, 0x79, 0xa0, 0xf8, 0xff,
+            0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(13));
+        // stdw [%r10-8], -1, mov %r1, 1, lock add32 [%r10-8], %r1, ldxdw %r0, [%r10-8], exit
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xb7, 0x01, 0x00, 0x00, 0x01, 0x00,
+            0x00, 0x00, 0xc3, 0x1a, 0xf8, 0xff, 0x00, 0x00, 0x00, 0x00, 0x79, 0xa0, 0xf8, 0xff,
+            0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0xffff_ffff_0000_0000));
+        // stdw [%r10-8], 12, mov %r1, 10, lock or [%r10-8], %r1, ldxdw %r0, [%r10-8], exit
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0x0c, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00, 0x0a, 0x00,
+            0x00, 0x00, 0xdb, 0x1a, 0xf8, 0xff, 0x40, 0x00, 0x00, 0x00, 0x79, 0xa0, 0xf8, 0xff,
+            0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(14));
+    }
+    #[test]
+    fn helper_tests() {
+        // mov %r1, 6, call 5, add %r0, 100, exit
+        let p = [
+            0xb7, 0x01, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x85, 0x00, 0x00, 0x00, 0x05, 0x00,
+            0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(106));
+        // call local f, mov %r0, 100, exit
+        // f: mov %r1, 0, call 5, exit
+        let p = [
+            0x85, 0x10, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xb7, 0x00, 0x00, 0x00, 0x64, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x85, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x95, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(0));
+        // call 7, exit
+        let p = [
+            0x85, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&p, &mut []),
+            Err(VmError::UnknownHelper { pc: 0, id: 7 })
+        );
+        // A call with src = 2, exit
+        let p = [
+            0x85, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+
+        assert_eq!(
+            run(&p, &mut []),
+            Err(VmError::BadOpcode {
+                pc: 0,
+                opcode: 0x85,
+            })
+        );
+    }
+    #[test]
+    fn stack_limit_tests() {
+        // ldxdw %r0, [%r10+0], exit
+        let p = [
+            0x79, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&p, &mut []),
+            Err(VmError::OutOfBounds {
+                pc: 0,
+                addr: 0x10_0000_0200
+            })
+        );
+        // call local f, ldxdw %r0, [%r10+504], exit
+        // f: stdw [%r10-8], 77, exit
+        let p = [
+            0x85, 0x10, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x79, 0xa0, 0xf8, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7a, 0x0a, 0xf8, 0xff,
+            0x4d, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&p, &mut []),
+            Err(VmError::OutOfBounds {
+                pc: 1,
+                addr: 0x10_0000_03f8
+            })
+        );
+    }
+    #[test]
+    fn function_stack_tests() {
+        // stdw [%r10-8], 55, call local f, ldxdw %r0, [%r10-8], exit
+        // f: stdw [%r10-8], 1, exit
+        let p = [
+            0x7a, 0x0a, 0xf8, 0xff, 0x37, 0x00, 0x00, 0x00, 0x85, 0x10, 0x00, 0x00, 0x02, 0x00,
+            0x00, 0x00, 0x79, 0xa0, 0xf8, 0xff, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x7a, 0x0a, 0xf8, 0xff, 0x01, 0x00, 0x00, 0x00, 0x95, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(55));
+        // 8 nested calls, and each one stores something in its own stack
+        // mov %r1, 8, call local f, mov %r0, 3, exit
+        // f: stdw [%r10-8], 7, add %r1, -1, jeq %r1, 0, done, call local f, done: exit
+        let p = [
+            0xb7, 0x01, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x85, 0x10, 0x00, 0x00, 0x02, 0x00,
+            0x00, 0x00, 0xb7, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x7a, 0x0a, 0xf8, 0xff, 0x07, 0x00, 0x00, 0x00, 0x07, 0x01,
+            0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x15, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x85, 0x10, 0x00, 0x00, 0xfc, 0xff, 0xff, 0xff, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(3));
+    }
+    #[test]
+    fn call_tests() {
+        // mov %r6, 100, mov %r1, 7, call local addone, add %r0, %r6, exit
+        // addone: mov %r6, 1, add %r1, %r6, mov %r0, %r1, exit
+        let p = [
+            0xb7, 0x06, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0xb7, 0x01, 0x00, 0x00, 0x07, 0x00,
+            0x00, 0x00, 0x85, 0x10, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x60, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb7, 0x06,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xbf, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(108));
+        // mov %r1, 5, call local addone, exit
+        // addone: add %r1, 1, call local double, exit
+        // double: mov %r0, %r1, add %r0, %r0, exit
+        let p = [
+            0xb7, 0x01, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x85, 0x10, 0x00, 0x00, 0x01, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x01, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x85, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x95, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbf, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Ok(12));
+        // f: call local f, exit
+        let p = [
+            0x85, 0x10, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut []), Err(VmError::TooManyCalls { pc: 0 }));
+    }
+    #[test]
     fn store_tests() {
         // mov %r3, 0x1234, stxh [%r10-6], %r3, ldxb %r0, [%r10-5], exit
         let p = [
@@ -731,66 +1175,65 @@ mod tests {
                 opcode: 0x8b,
             })
         );
-   
     }
-         #[test]
-        fn memory_error_tests() {
-            // 1. ldxdw %r0, [%r1+1], exit
-            // Read 8 bytes starting at position 1 of an 8-byte input.
-            let ldx_input_oob_bytes = [
-                0x79, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00,
-            ];
-            assert_eq!(
-                run(&ldx_input_oob_bytes, &mut [0u8; 8]),
-                Err(VmError::OutOfBounds {
-                    pc: 0,
-                    addr: 0x4000_0000_0000_0001,
-                })
-            );
+    #[test]
+    fn memory_error_tests() {
+        // 1. ldxdw %r0, [%r1+1], exit
+        // Read 8 bytes starting at position 1 of an 8-byte input.
+        let ldx_input_oob_bytes = [
+            0x79, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&ldx_input_oob_bytes, &mut [0u8; 8]),
+            Err(VmError::OutOfBounds {
+                pc: 0,
+                addr: 0x4000_0000_0000_0001,
+            })
+        );
 
-            // 2. stb [%r10-513], 1, exit
-            // Write one byte below the beginning of the 512-byte stack.
-            let st_stack_oob_bytes = [
-                0x72, 0x0a, 0xff, 0xfd, 0x01, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00,
-            ];
-            assert_eq!(
-                run(&st_stack_oob_bytes, &mut []),
-                Err(VmError::OutOfBounds {
-                    pc: 0,
-                    addr: 0x0f_ffff_ffff,
-                })
-            );
+        // 2. stb [%r10-513], 1, exit
+        // Write one byte below the beginning of the 512-byte stack.
+        let st_stack_oob_bytes = [
+            0x72, 0x0a, 0xff, 0xfd, 0x01, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&st_stack_oob_bytes, &mut []),
+            Err(VmError::OutOfBounds {
+                pc: 0,
+                addr: 0x0f_ffff_ffff,
+            })
+        );
 
-            // 3. mov %r3, -1, ldxw %r0, [%r3+0], exit
-            // Read 4 bytes at u64::MAX: must reject without overflow panic.
-            let ldx_address_overflow_bytes = [
-                0xb7, 0x03, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x61, 0x30, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            ];
-            assert_eq!(
-                run(&ldx_address_overflow_bytes, &mut []),
-                Err(VmError::OutOfBounds {
-                    pc: 1,
-                    addr: u64::MAX,
-                })
-            );
+        // 3. mov %r3, -1, ldxw %r0, [%r3+0], exit
+        // Read 4 bytes at u64::MAX: must reject without overflow panic.
+        let ldx_address_overflow_bytes = [
+            0xb7, 0x03, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x61, 0x30, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&ldx_address_overflow_bytes, &mut []),
+            Err(VmError::OutOfBounds {
+                pc: 1,
+                addr: u64::MAX,
+            })
+        );
 
-            // 4. Invalid 64-bit sign-extending load (opcode 0x99), exit
-            // MEMSX supports only 1, 2 and 4-byte loads.
-            let ldx_invalid_signed_size_bytes = [
-                0x99, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00,
-            ];
-            assert_eq!(
-                run(&ldx_invalid_signed_size_bytes, &mut [0u8; 8]),
-                Err(VmError::BadOpcode {
-                    pc: 0,
-                    opcode: 0x99,
-                })
-            );
-        }
+        // 4. Invalid 64-bit sign-extending load (opcode 0x99), exit
+        // MEMSX supports only 1, 2 and 4-byte loads.
+        let ldx_invalid_signed_size_bytes = [
+            0x99, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            run(&ldx_invalid_signed_size_bytes, &mut [0u8; 8]),
+            Err(VmError::BadOpcode {
+                pc: 0,
+                opcode: 0x99,
+            })
+        );
+    }
     #[test]
     fn load_tests() {
         let mut m = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99];
