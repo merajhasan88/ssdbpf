@@ -90,6 +90,17 @@ it returns r1 in r0, and if that is 0 the whole program ends with 0, even inside
 
 It exists for the tests only. A drive would offer helpers of its own, chosen by the code that calls `run`.
 
+## Fields that an instruction doesn't use
+
+`add %r0, %r1` is `0f 10 00 00 00 00 00 00`. It has no use for imm, so imm must be 0. With a leftover 5 there,
+`0f 10 00 00 05 00 00 00`, the program is refused with `UnusedField`, as in uBPF: such a value usually means that the program
+was damaged or wrongly built.
+
+`unused_fields_are_zero` has the rules. `run_with_limit` applies them to every slot once, before the first instruction runs, so
+such a program changes nothing in the input, even if the bad slot would never be reached. Checking each instruction as it
+runs would do too, but it made the program at the top 25 to 32% slower. Checking once made no difference that could be
+measured.
+
 ## The instruction limit
 
 A program may execute a limited number of instructions. Then it stops with `BudgetExceeded`, so an endless loop can't hang the

@@ -66,6 +66,11 @@ pub enum VmError {
         pc: usize,
         id: i32,
     },
+    /// The instruction has something in a field that it doesn't use.
+    UnusedField {
+        pc: usize,
+        opcode: u8,
+    },
 }
 
 /// Display for VmError
@@ -105,6 +110,12 @@ impl fmt::Display for VmError {
             }
             VmError::UnknownHelper { pc, id } => {
                 write!(f, "Unknown helper function ID {id} at PC {pc}")
+            }
+            VmError::UnusedField { pc, opcode } => {
+                write!(
+                    f,
+                    "opcode 0x{opcode:02X} at PC {pc}: a field it doesn't use isn't 0"
+                )
             }
         }
     }
@@ -234,6 +245,34 @@ fn write_reg(regs: &mut [u64; 11], reg: u8, pc: usize, value: u64) -> Result<(),
 pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
     run_with_limit(program, mem, 10_000)
 }
+
+/// True if every field that this instruction doesn't use is 0.
+fn unused_fields_are_zero(insn: &Insn) -> bool {
+    let class = insn.opcode & 0x07;
+    let source = insn.opcode & 0x08;
+
+    match insn.opcode {
+        0x05 => insn.dst == 0 && insn.src == 0 && insn.imm == 0,
+        0x06 => insn.dst == 0 && insn.src == 0 && insn.off == 0,
+        0x85 => insn.dst == 0 && insn.off == 0,
+        0x95 => insn.dst == 0 && insn.src == 0 && insn.off == 0 && insn.imm == 0,
+        0x84 | 0x87 => insn.src == 0 && insn.imm == 0,
+        0xd4 | 0xd7 | 0xdc => insn.src == 0 && insn.off == 0,
+
+        // atomics use all four fields; lddw has its own check, in its arm
+        0xc3 | 0xdb | 0x18 => true,
+
+        // everything else follows from the class
+        _ => match class {
+            0x04..=0x07 if source == SOURCE_K => insn.src == 0,
+            0x04..=0x07 if source == SOURCE_X => insn.imm == 0,
+            0x01 | 0x03 => insn.imm == 0,
+            0x02 => insn.src == 0,
+            _ => true,
+        },
+    }
+}
+
 /// Like `run`, but stops after `limit` instructions instead of 10,000.
 pub fn run_with_limit(program: &[u8], mem: &mut [u8], limit: usize) -> Result<u64, VmError> {
     // Each run gets fresh registers. Every call to run is a new program starting from a clean state. Nothing left over from a previous program can leak into the next one, which matters when untrusted programs run one after another on an SSD.
@@ -241,6 +280,18 @@ pub fn run_with_limit(program: &[u8], mem: &mut [u8], limit: usize) -> Result<u6
 
     if program.is_empty() || !program.len().is_multiple_of(8) {
         return Err(VmError::InvalidProgramLength { len: program.len() });
+    }
+    let mut slot: usize = 0;
+    while slot < program.len() / 8 {
+        let insn = decode(program, slot)?;
+        if !unused_fields_are_zero(&insn) {
+            return Err(VmError::UnusedField {
+                pc: slot,
+                opcode: insn.opcode,
+            });
+        }
+        // the second slot of lddw isn't an instruction: step over it
+        slot = slot.wrapping_add(if insn.opcode == 0x18 { 2 } else { 1 });
     }
     regs[2] = mem.len() as u64;
     regs[1] = INPUT_BASE;
@@ -1777,6 +1828,77 @@ mod tests {
             Err(VmError::BadOpcode {
                 pc: 0,
                 opcode: 0x18
+            })
+        );
+    }
+    #[test]
+    fn unused_field_tests() {
+        let exit = [0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let bad: [[u8; 8]; 36] = [
+            // ja: dst, src, imm
+            [0x05, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x05, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x05, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            // ja with its distance in imm: dst, src, off
+            [0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x06, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00],
+            // call: dst, off
+            [0x85, 0x01, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            [0x85, 0x00, 0x02, 0x00, 0x05, 0x00, 0x00, 0x00],
+            // exit: dst, src, off, imm
+            [0x95, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x95, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x95, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x95, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            // neg, 32 and 64 bits: src, imm
+            [0x84, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x84, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            [0x87, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x87, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            // le, bswap, be: src, off
+            [0xd4, 0x10, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00],
+            [0xd4, 0x00, 0x02, 0x00, 0x10, 0x00, 0x00, 0x00],
+            [0xd7, 0x10, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00],
+            [0xd7, 0x00, 0x02, 0x00, 0x10, 0x00, 0x00, 0x00],
+            [0xdc, 0x10, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00],
+            [0xdc, 0x00, 0x02, 0x00, 0x10, 0x00, 0x00, 0x00],
+            // add32, add, jeq32, jeq with imm: src
+            [0x04, 0x10, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            [0x07, 0x10, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            [0x16, 0x10, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            [0x15, 0x10, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            // add32, add, jeq32, jeq with a register: imm
+            [0x0c, 0x10, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            [0x0f, 0x10, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            [0x1e, 0x10, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            [0x1d, 0x10, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00],
+            // ldxb, ldxsb, stxb: imm
+            [0x71, 0xa0, 0xf8, 0xff, 0x05, 0x00, 0x00, 0x00],
+            [0x91, 0xa0, 0xf8, 0xff, 0x05, 0x00, 0x00, 0x00],
+            [0x73, 0x0a, 0xf8, 0xff, 0x05, 0x00, 0x00, 0x00],
+            // stb: src
+            [0x72, 0x1a, 0xf8, 0xff, 0x05, 0x00, 0x00, 0x00],
+            // ldxdw, stxdw: imm
+            [0x79, 0xa0, 0xf8, 0xff, 0x05, 0x00, 0x00, 0x00],
+            [0x7b, 0x0a, 0xf8, 0xff, 0x05, 0x00, 0x00, 0x00],
+        ];
+        for insn in bad {
+            assert_eq!(
+                run([insn, exit].as_flattened(), &mut []),
+                Err(VmError::UnusedField {
+                    pc: 0,
+                    opcode: insn[0]
+                }),
+                "{insn:02x?}"
+            );
+        }
+        // checked before anything runs: slot 1 is never reached, and still refused
+        assert_eq!(
+            run([exit, bad[0]].as_flattened(), &mut []),
+            Err(VmError::UnusedField {
+                pc: 1,
+                opcode: 0x05
             })
         );
     }

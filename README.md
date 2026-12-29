@@ -88,7 +88,8 @@ message asking for the RISC-V target.
 
   Register numbers, jump targets and memory addresses are checked, r10 (the frame pointer) can't be written, and a
   program is stopped after 10,000 instructions, or after a limit that the caller chooses (`run_with_limit`); any of these
-  problems ends the run with an error, never a crash.
+  problems ends the run with an error, never a crash. A program with a leftover value in a field that the instruction doesn't
+  use is refused before it starts.
 - **A conformance plugin** (`src/bin/conformance_plugin.rs`): the small program that the
   [bpf_conformance](https://github.com/Alan-Jowett/bpf_conformance) test suite starts for each test. It reads the
   program as hex text on stdin and the test's memory as its first argument, runs the interpreter, and prints r0 in
