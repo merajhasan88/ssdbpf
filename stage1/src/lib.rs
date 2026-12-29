@@ -22,6 +22,7 @@ const STACK_BASE: u64 = 0x10_0000_0000;
 const INPUT_BASE: u64 = 0x4000_0000_0000_0000;
 /// Bytes of stack.
 const STACK_SIZE: usize = 512;
+/// main isn't counted: 8 means main and 8 calls. Linux's number does count main.
 const MAX_FRAMES: usize = 8;
 /// Bytes for main's stack, plus one more stack for each call in progress.
 const ALL_STACKS: usize = STACK_SIZE * (MAX_FRAMES + 1);
@@ -204,12 +205,25 @@ fn translate<'a>(
     let end: usize = len.checked_add(position).ok_or(oob)?;
 
     // the bytes from position up to end (not including end) of `region`
-    /*match region.get_mut(position..end) {
-        Some(bytes) => Ok(bytes),
-        None => return Err(oob),
-    }*/
+
     //Turning Some(x) into Ok(x) and None into an error is exactly what .ok_or(...) does, so the whole match fits on one line:
     region.get_mut(position..end).ok_or(oob)
+}
+
+fn read_reg(regs: &[u64; 11], reg: u8, pc: usize) -> Result<u64, VmError> {
+    let r: usize = usize::from(reg);
+    let value: u64 = *regs.get(r).ok_or(VmError::InvalidRegister { pc, reg: r })?;
+    Ok(value)
+}
+
+fn write_reg(regs: &mut [u64; 11], reg: u8, pc: usize, value: u64) -> Result<(), VmError> {
+    let r = usize::from(reg);
+    match regs.get_mut(r) {
+        Some(slot) if r != 10 => *slot = value,
+        Some(_) => return Err(VmError::ReadOnlyRegister { pc, reg: r }),
+        None => return Err(VmError::InvalidRegister { pc, reg: r }),
+    }
+    Ok(())
 }
 
 /// Runs `program` (raw eBPF bytes, little-endian) with `mem` as its input memory, and returns r0.
@@ -218,9 +232,13 @@ fn translate<'a>(
 /// - r2 holds the length of `mem` in bytes when the program starts
 /// - r0 at `exit` is the program's result
 pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
+    run_with_limit(program, mem, 10_000)
+}
+/// Like `run`, but stops after `limit` instructions instead of 10,000.
+pub fn run_with_limit(program: &[u8], mem: &mut [u8], limit: usize) -> Result<u64, VmError> {
     // Each run gets fresh registers. Every call to run is a new program starting from a clean state. Nothing left over from a previous program can leak into the next one, which matters when untrusted programs run one after another on an SSD.
     let mut regs = [0u64; 11];
-    let budget: usize = 10_000;
+
     if program.is_empty() || !program.len().is_multiple_of(8) {
         return Err(VmError::InvalidProgramLength { len: program.len() });
     }
@@ -232,7 +250,7 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
     let mut pc: usize = 0;
     let mut frames = [Frame::default(); MAX_FRAMES];
     let mut depth: usize = 0;
-    for _ in 0..budget {
+    for _ in 0..limit {
         let insn = decode(program, pc)?;
         let class = insn.opcode & 0x07;
         let source = insn.opcode & 0x08;
@@ -336,21 +354,12 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                     0x00 if source == SOURCE_K => true, // JA: always jumps, Unconditional jump
                     //conditional jumps
                     0x10 | 0x20 | 0x30 | 0x40 | 0x50 | 0x60 | 0x70 | 0xa0 | 0xb0 | 0xc0 | 0xd0 => {
-                        let dst_value: u64 =
-                            *regs
-                                .get(usize::from(insn.dst))
-                                .ok_or(VmError::InvalidRegister {
-                                    pc: here,
-                                    reg: usize::from(insn.dst),
-                                })?;
+                        let dst_value: u64 = read_reg(&regs, insn.dst, here)?;
+
                         let operand: u64 = if source == SOURCE_K {
                             insn.imm as i64 as u64
                         } else {
-                            let s = usize::from(insn.src);
-                            //.get returns None for any number past the last slot
-                            *regs
-                                .get(s)
-                                .ok_or(VmError::InvalidRegister { pc: here, reg: s })?
+                            read_reg(&regs, insn.src, here)?
                         };
 
                         match condition(code, dst_value, operand, wide) {
@@ -385,21 +394,11 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                 let operand: u64 = if source == SOURCE_K {
                     insn.imm as i64 as u64
                 } else {
-                    let s = usize::from(insn.src);
-                    //.get returns None for any number past the last slot
-                    *regs
-                        .get(s)
-                        .ok_or(VmError::InvalidRegister { pc: here, reg: s })?
+                    read_reg(&regs, insn.src, here)?
                 };
 
                 //Assign dst value
-                let dst_value: u64 =
-                    *regs
-                        .get(usize::from(insn.dst))
-                        .ok_or(VmError::InvalidRegister {
-                            pc: here,
-                            reg: usize::from(insn.dst),
-                        })?;
+                let dst_value: u64 = read_reg(&regs, insn.dst, here)?;
                 // Applying the operations and checking if they work
                 let result: u64 = match code {
                     0xb0 if insn.off == 0 => operand,
@@ -458,12 +457,7 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                     }
                 };
                 //Write result into dst
-                let r = usize::from(insn.dst);
-                match regs.get_mut(r) {
-                    Some(slot) if r != 10 => *slot = result,
-                    Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: r }),
-                    None => return Err(VmError::InvalidRegister { pc: here, reg: r }),
-                };
+                write_reg(&mut regs, insn.dst, here, result)?;
             }
             //ALU 32 bit
             0x04 => {
@@ -471,22 +465,11 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                 let operand: u32 = if source == SOURCE_K {
                     insn.imm as u32
                 } else {
-                    let s = usize::from(insn.src);
-                    //.get returns None for any number past the last slot
-                    *regs
-                        .get(s)
-                        .ok_or(VmError::InvalidRegister { pc: here, reg: s })?
-                        as u32
+                    read_reg(&regs, insn.src, here)? as u32
                 };
 
                 //Assign 64bit dst value
-                let dst_value64: u64 =
-                    *regs
-                        .get(usize::from(insn.dst))
-                        .ok_or(VmError::InvalidRegister {
-                            pc: here,
-                            reg: usize::from(insn.dst),
-                        })?;
+                let dst_value64: u64 = read_reg(&regs, insn.dst, here)?;
 
                 //Assign 32bit dst value
                 let dst_value: u32 = dst_value64 as u32;
@@ -571,12 +554,7 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                 };
 
                 //Write result into dst
-                let r = usize::from(insn.dst);
-                match regs.get_mut(r) {
-                    Some(slot) if r != 10 => *slot = result64,
-                    Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: r }),
-                    None => return Err(VmError::InvalidRegister { pc: here, reg: r }),
-                };
+                write_reg(&mut regs, insn.dst, here, result64)?;
             }
             // LD class: only lddw, the one instruction that takes two slots
             0x00 => {
@@ -605,12 +583,7 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                     (u64::from(second_slot.imm as u32) << 32) | u64::from(insn.imm as u32);
 
                 //Write result into dst
-                let r = usize::from(insn.dst);
-                match regs.get_mut(r) {
-                    Some(slot) if r != 10 => *slot = result,
-                    Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: r }),
-                    None => return Err(VmError::InvalidRegister { pc: here, reg: r }),
-                };
+                write_reg(&mut regs, insn.dst, here, result)?;
             }
             // LDX class: loads
             0x01 => {
@@ -637,10 +610,8 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                     }
                 };
                 // Extract value of src
-                let s = usize::from(insn.src);
-                let src_value: u64 = *regs
-                    .get(s)
-                    .ok_or(VmError::InvalidRegister { pc: here, reg: s })?;
+
+                let src_value: u64 = read_reg(&regs, insn.src, here)?;
 
                 let addr: u64 = src_value.wrapping_add_signed(insn.off as i64);
                 // the first `in_use` bytes of `stack`
@@ -667,12 +638,7 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                 } else {
                     value
                 };
-                let r = usize::from(insn.dst);
-                match regs.get_mut(r) {
-                    Some(slot) if r != 10 => *slot = result,
-                    Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: r }),
-                    None => return Err(VmError::InvalidRegister { pc: here, reg: r }),
-                };
+                write_reg(&mut regs, insn.dst, here, result)?;
             }
 
             // STX class, mode 0xc0: atomics
@@ -690,18 +656,10 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                 };
 
                 // the value in register src
-                let s = usize::from(insn.src);
-                let value: u64 = *regs
-                    .get(s)
-                    .ok_or(VmError::InvalidRegister { pc: here, reg: s })?;
+
+                let value: u64 = read_reg(&regs, insn.src, here)?;
                 // the address: the value in register dst (r10), plus insn.off
-                let dst_value: u64 =
-                    *regs
-                        .get(usize::from(insn.dst))
-                        .ok_or(VmError::InvalidRegister {
-                            pc: here,
-                            reg: usize::from(insn.dst),
-                        })?;
+                let dst_value: u64 = read_reg(&regs, insn.dst, here)?;
                 let addr: u64 = dst_value.wrapping_add_signed(insn.off as i64);
 
                 let used_stack = stack
@@ -730,9 +688,7 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                     // cmpxchg: swap only if memory holds the expected number
                     0xf1 => {
                         // the expected number, from r0
-                        let r0 = *regs
-                            .first()
-                            .ok_or(VmError::InvalidRegister { pc: here, reg: 0 })?;
+                        let r0 = read_reg(&regs, 0, here)?;
 
                         let expected: u64 = if size == 4 { r0 as u32 as u64 } else { r0 };
                         // what memory holds afterwards: one number if
@@ -747,6 +703,15 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                     }
                 };
 
+                // fetch: the lowest bit of imm is 1
+                if insn.imm == 0xf1 {
+                    // put `old` into r0
+                    regs[0] = old;
+                } else if insn.imm & 0x01 != 0 {
+                    // write `old` into register src
+                    write_reg(&mut regs, insn.src, here, old)?;
+                }
+
                 // put `new` into memory
                 let new_memory = new.to_le_bytes();
 
@@ -755,19 +720,6 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                         .get(..slice.len())
                         .ok_or(VmError::OutOfBounds { pc: here, addr })?,
                 );
-                // fetch: the lowest bit of imm is 1
-                if insn.imm == 0xf1 {
-                    // put `old` into r0
-                    regs[0] = old;
-                } else if insn.imm & 0x01 != 0 {
-                    // write `old` into register src
-
-                    match regs.get_mut(s) {
-                        Some(slot) if s != 10 => *slot = old,
-                        Some(_) => return Err(VmError::ReadOnlyRegister { pc: here, reg: s }),
-                        None => return Err(VmError::InvalidRegister { pc: here, reg: s }),
-                    };
-                }
             }
 
             // ST and STX classes: stores
@@ -793,13 +745,7 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
 
                 let value: u64 = match class {
                     0x02 => insn.imm as u64,
-                    0x03 => {
-                        let s = usize::from(insn.src);
-
-                        *regs
-                            .get(s)
-                            .ok_or(VmError::InvalidRegister { pc: here, reg: s })?
-                    }
+                    0x03 => read_reg(&regs, insn.src, here)?,
                     _ => {
                         return Err(VmError::BadOpcode {
                             pc: here,
@@ -807,13 +753,7 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
                         });
                     }
                 };
-                let dst_value: u64 =
-                    *regs
-                        .get(usize::from(insn.dst))
-                        .ok_or(VmError::InvalidRegister {
-                            pc: here,
-                            reg: usize::from(insn.dst),
-                        })?;
+                let dst_value: u64 = read_reg(&regs, insn.dst, here)?;
                 let addr: u64 = dst_value.wrapping_add_signed(insn.off as i64);
                 // the first `in_use` bytes of `stack`
                 let used_stack = stack
@@ -845,7 +785,46 @@ pub fn run(program: &[u8], mem: &mut [u8]) -> Result<u64, VmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    #[test]
+    fn refused_atomic_tests() {
+        // lock fetch add [%r1+0], %r10, exit: refused, and memory stays as it was
+        let p = [
+            0xdb, 0xa1, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        let mut m = [1, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            run(&p, &mut m),
+            Err(VmError::ReadOnlyRegister { pc: 0, reg: 10 })
+        );
+        assert_eq!(m, [1, 0, 0, 0, 0, 0, 0, 0]);
+        // mov %r0, 1, lock cmpxchg [%r1+0], %r10, exit: allowed, because it only reads r10
+        let p = [
+            0xb7, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xdb, 0xa1, 0x00, 0x00, 0xf1, 0x00,
+            0x00, 0x00, 0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(run(&p, &mut m), Ok(1));
+        assert_eq!(m, [0x00, 0x02, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00]);
+    }
+    #[test]
+    fn instruction_limit_tests() {
+        // the byte-sum program: 6 instructions for each byte, and 3 more
+        let p = [
+            0xb7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x02, 0x05, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x71, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x30, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x07, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x17, 0x02,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0xfa, 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut block = [1u8; 4096];
+        assert_eq!(run_with_limit(&p, &mut block, 24_579), Ok(4096));
+        assert_eq!(
+            run_with_limit(&p, &mut block, 24_578),
+            Err(VmError::BudgetExceeded { pc: 7 })
+        );
+        // run itself still stops after 10,000
+        assert_eq!(run(&p, &mut block), Err(VmError::BudgetExceeded { pc: 4 }));
+    }
     #[test]
     fn decode_my_instructions() {
         let p = [0xb7, 0x04, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00];

@@ -92,11 +92,11 @@ It exists for the tests only. A drive would offer helpers of its own, chosen by 
 
 ## The instruction limit
 
-A program may execute 10,000 instructions. Then it stops with `BudgetExceeded`, so an endless loop can't hang the drive.
+A program may execute a limited number of instructions. Then it stops with `BudgetExceeded`, so an endless loop can't hang the
+drive. `run` allows 10,000. `run_with_limit` lets the caller choose.
 
-The limit is low for real work. The program at the top executes 6 instructions for each byte and 3 more, so it manages 1,666
-bytes (9,999 instructions) and stops at 1,667. A 4,096-byte block would need 24,579. The number is fixed inside `run` for
-now; the caller should be able to choose it.
+Real work needs that choice. The program at the top executes 6 instructions for each byte and 3 more, so with `run` it manages
+1,666 bytes (9,999 instructions) and stops at 1,667. A 4,096-byte block needs a limit of at least 24,579.
 
 ## Atomic instructions
 
